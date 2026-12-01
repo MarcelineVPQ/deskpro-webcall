@@ -1,57 +1,106 @@
 # deskpro-webcall
 
-A two-person browser video call, built from the WebRTC samples
-[getUserMedia demo](https://github.com/webrtc/samples/tree/gh-pages/src/content/getusermedia/gum),
-for running as a web app on a Cisco Desk Pro (or any modern browser).
+A simple two-party WebRTC video call between a **Cisco Desk Pro** (RoomOS WebEngine) and a laptop
+browser. Both sides open the same GitHub Pages site, enter the same room ID, and connect
+peer-to-peer. It uses no frameworks, and you don't need to run a server.
 
-- `public/`: the page. The camera and mic come from `getUserMedia`. The call uses an `RTCPeerConnection` with "perfect negotiation" (no glare when both sides start at once).
-- `server.js`: Node standard library only, no `npm install`. It serves `public/` over HTTPS and relays signaling (SDP and ICE candidates) between the two peers in a room. It uses Server-Sent Events plus POST, not WebSockets.
-- `scripts/make-cert.sh`: creates a local CA and a server certificate. `getUserMedia` needs HTTPS.
+**Site:** https://marcelinevpq.github.io/deskpro-webcall/
+**Camera check:** https://marcelinevpq.github.io/deskpro-webcall/check.html (Phase 1: confirmed
+on a Desk Pro that the WebEngine gives web pages the camera and microphone through `getUserMedia`)
 
-## Camera check (GitHub Pages)
+Derived from the WebRTC samples
+[getUserMedia demo](https://github.com/webrtc/samples/tree/gh-pages/src/content/getusermedia/gum)
+(see `LICENSE-webrtc-samples.md`).
 
-https://marcelinevpq.github.io/deskpro-webcall/ serves `index.html` from the repo root. It's a single
-page that asks for the camera and mic as soon as it loads, shows the local preview, and prints any
-error on screen. Open it on the Desk Pro first to see whether the WebEngine exposes the camera and
-mic at all, before you set up the call server. You don't need your own certificate, because GitHub
-Pages already serves it over HTTPS.
+## Make a call
 
-## Run
+1. On the Desk Pro, open the site. For example, run this from the xAPI or console:
+   `xCommand UserInterface WebView Display Url: "https://marcelinevpq.github.io/deskpro-webcall/"`
+   Or add it as a Web App in Control Hub or the UI Extensions Editor so it gets a permanent button.
+2. On the laptop, open the same URL in Chrome, Edge or Firefox.
+3. On both, enter the **same room ID** (at least 6 characters) and press **Join**.
+4. The page connects on its own. Use **Mute** and **Hang up** during the call. **Diagnostics** opens the
+   side panel.
+
+To fill in the room ID, add `?room=<id>` to the URL. That's handy for a Desk Pro Web App button.
+
+Use headphones on the laptop. The two devices in one room will feed back otherwise.
+
+## How it works
+
+- **Media:** `getUserMedia({video: true, audio: true})` feeds one `RTCPeerConnection` per call. Media
+  goes directly between the two devices.
+- **Signaling** (`assets/app.js`): it goes through an ntfy-compatible HTTP publish/subscribe relay, by default
+  the free public [ntfy.sh](https://ntfy.sh). Each side receives with an `EventSource` on
+  `{relay}/{topic}/sse` and sends by `POST`ing to `{relay}/{topic}`.
+  - The **topic** is a hash of the room ID.
+  - **Every message is encrypted** (AES-GCM, with the key derived from the room ID by PBKDF2). ntfy.sh keeps
+    messages for about 12 hours, but all it ever sees is unreadable ciphertext. The room ID is effectively a
+    password, so make it hard to guess.
+  - Messages are compressed and split into chunks of up to 3000 characters, because ntfy.sh turns
+    message bodies over 4096 bytes into file attachments.
+- **Call setup** has no collisions: each side announces itself with `hello`, the side with the lower random
+  id sends the offer, and the other side answers. Offers and answers include their ICE candidates
+  (non-trickle), so a call takes about 4 relay messages per side. A `bye` goes out on hang-up.
+- **Room limit:** two people per room. A third person is ignored while a call is live, and that shows in the event log.
+
+## URL options
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `room=<id>` | (empty) | Fill in the room ID |
+| `signal=<url>` | `https://ntfy.sh` | Signaling relay, e.g. your own `server.js` (see below) |
+| `stun=<url,url>` or `stun=none` | `stun:stun.l.google.com:19302` | STUN servers |
+| `turn=<url>&user=<u>&pass=<p>` | none | TURN relay, for networks where direct media can't get through |
+
+## Diagnostics
+
+The **Diagnostics** panel shows:
+- room, your id and the peer's id, signaling state and relay, ICE servers in use;
+- the local camera and mic (device label, live or ended, muted);
+- connection, ICE, gathering and signaling states;
+- the selected ICE candidate pair (type, protocol, address), RTT and available bandwidth;
+- for each direction: codec, resolution and fps, bitrate, packet loss, jitter, dropped frames, and what limits quality.
+
+The **event log** lists every signaling message and state change. Errors appear on screen in red,
+because the Desk Pro has no visible console.
+
+| What you see | Likely cause |
+| --- | --- |
+| Stuck on "Waiting for the other side..." | Different room IDs, or the relay is blocked: check that "Signaling" says `open` on both sides |
+| "Failed: no media path" | The two devices can't reach each other directly. Add a TURN server (`?turn=`), or check firewalls between the Desk Pro VLAN and the laptop |
+| Selected pair shows `relay` | Media is going through TURN (it works, but adds latency) |
+| Selected pair shows `.local` addresses | The browser hid its real IP behind an mDNS name. Firefox does this. Across subnets, the Desk Pro may not resolve it; STUN or TURN gives other candidates |
+
+## Self-hosted relay (optional)
+
+If ntfy.sh is blocked by a firewall, or you'd rather keep signaling on your own network, run the bundled
+relay. It's Node standard library only, with no `npm install`. It speaks the same small subset of the ntfy
+protocol and also serves the page.
 
 ```bash
-scripts/make-cert.sh <server-lan-ip>          # once; regenerate if the IP changes
-node server.js                                  # https://<server-lan-ip>:8443
+scripts/make-cert.sh <server-lan-ip>     # once; then upload certs/ca.pem to the Desk Pro as a trusted CA
+node server.js                            # https://<server-lan-ip>:8443
 ```
 
-Open `https://<server-lan-ip>:8443` on two devices. On each one, press **Open camera** and then **Call**, using the same room name.
+Open `https://<server-lan-ip>:8443/?signal=https://<server-lan-ip>:8443` on both sides, or use the
+GitHub Pages URL with the same `?signal=` parameter. The laptop also has to trust `certs/ca.pem`.
 
-**Calls across networks or NAT:** with no ICE servers configured, calls only connect on the same LAN or routed network. To call across NAT, give the server STUN, or STUN plus TURN, servers:
+## Tests
+
+`tests/run-e2e.sh` runs two headless Firefox sessions with a fake camera and mic. They join the same room
+and the script checks that both connect, both receive video, mute and unmute work, and hang-up reaches the
+other side.
 
 ```bash
-ICE_SERVERS='[{"urls":"stun:stun.example.org:3478"}]' node server.js
+tests/run-e2e.sh          # through the local server.js relay
+tests/run-e2e.sh ntfy     # through ntfy.sh with the default STUN server
 ```
 
-## Load it on the Desk Pro
-
-> **Unverified:** I haven't confirmed that RoomOS's WebEngine grants camera and mic to an arbitrary web app.
-> Cisco's [Web Engine best practices](https://help.webex.com/en-us/article/pdybr5/Best-practices-for-using-the-Web-Engine)
-> says joining WebRTC calls on meeting platforms through a web app is not supported. A
-> [community thread](https://community.cisco.com/t5/unified-communications-infrastructure/onprem-webrtc-with-deskpro-roomkit/m-p/4552164)
-> (2021, RoomOS 10, unofficial) mentions camera and microphone toggles under `WebEngine Features`.
-> Check this on the device and update this section with what you find.
-
-1. **Turn on the web engine.** In the device web UI, go to Settings → Configurations and set `WebEngine Mode: On`.
-2. **Trust the CA.** Upload `certs/ca.pem` under Security → Certificate Authorities. Without it, the WebEngine rejects the self-signed server certificate.
-3. **Allow camera and mic, if your RoomOS has the setting.** Look under `WebEngine` → `Features` for camera or microphone settings and set them to On.
-4. **Open the page.**
-   - Quick test from the xAPI or device console: `xCommand UserInterface WebView Display Url: "https://<server-lan-ip>:8443"`
-   - Permanent button: add a Web App in Control Hub (Devices → the device → Web apps) or in the UI Extensions Editor, with the same URL.
-5. **Debug.** Set `WebEngine RemoteDebugging: On` and inspect the page from desktop Chrome. Turn it off afterwards.
-
-**What the page reports:** if the device blocks the camera or mic, the page shows `NotAllowedError` or `NotFoundError`. If the camera works but the two sides can't connect, it shows `Call failed: no media path`, which means you need ICE servers (see above).
+It needs Node, Firefox and geckodriver.
 
 ## Limits
 
-- Two people per room. A third person gets "room full".
-- Rooms exist only in server memory. Restarting the server drops any calls in progress.
-- Anyone who can reach the server can join any room. Keep it on a trusted network.
+- Two people per room. If the call drops, press Hang up and Join again on both sides.
+- Anyone who knows the room ID can join that room.
+- ntfy.sh is a free public service with rate limits. A call uses only a handful of messages.

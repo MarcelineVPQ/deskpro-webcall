@@ -1,5 +1,6 @@
 # Backlog
 
-- Confirm on a real Desk Pro: WebEngine camera/mic access, CA trust path, RoomOS version. Update README "Load it on the Desk Pro".
-- Optional room PIN / shared secret on signaling.
-- TURN support notes (coturn) for calls across NAT.
+- Test Phase 2 on the real Desk Pro <-> laptop pair; note RoomOS version, selected candidate pair and stats in README.
+- Auto-recover after a dropped call (ICE restart / re-offer) instead of Hang up + Join.
+- TURN setup notes (coturn) for calls across NAT or locked-down VLANs.
+- Camera on/off button.

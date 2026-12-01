@@ -1,18 +1,24 @@
 #!/usr/bin/env node
-// deskpro-webcall server: serves public/ over HTTPS and relays WebRTC
-// signaling between the two peers of a room. No dependencies (Node stdlib).
+// Optional self-hosted signaling relay for deskpro-webcall (Node stdlib, no dependencies).
 //
-// Signaling: each peer opens an EventSource on /signal/events?room=R&id=ID
-// and POSTs JSON to /signal/send?room=R&id=ID; the server forwards each POST
-// to the other peer in the room. Rooms hold at most two peers.
+// The page uses https://ntfy.sh by default. Run this instead when ntfy.sh is
+// blocked by a firewall, or to keep signaling on your own network. It speaks
+// the subset of the ntfy protocol the page uses:
+//   GET  /<topic>/sse   Server-Sent Events: "open", then one "message" per publish
+//   POST /<topic>       publish the request body (text, max 4096 bytes)
+// and also serves the page itself (index.html, check.html, assets/).
 //
-// Usage: node server.js [--port 8443] [--cert certs/cert.pem] [--key certs/key.pem]
-// ICE servers (optional, for calls across NAT): ICE_SERVERS='[{"urls":"stun:..."}]'
+// Usage:
+//   scripts/make-cert.sh <server-ip>       # once; trust certs/ca.pem on the Desk Pro
+//   node server.js [--port 8443] [--cert certs/cert.pem] [--key certs/key.pem]
+// Then open https://<server-ip>:8443/?signal=https://<server-ip>:8443 on both clients
+// (or the GitHub Pages URL with the same ?signal= parameter).
 'use strict';
 
 const https = require('node:https');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 function arg(name, fallback) {
   const i = process.argv.indexOf(`--${name}`);
@@ -22,152 +28,100 @@ function arg(name, fallback) {
 const PORT = Number(arg('port', process.env.PORT || 8443));
 const CERT = arg('cert', path.join(__dirname, 'certs', 'cert.pem'));
 const KEY = arg('key', path.join(__dirname, 'certs', 'key.pem'));
-const PUBLIC = path.join(__dirname, 'public');
-const KEEPALIVE_MS = 20000; // SSE comment so proxies/WebEngine keep the stream open
-
-let iceServers = [];
-if (process.env.ICE_SERVERS) {
-  try {
-    iceServers = JSON.parse(process.env.ICE_SERVERS);
-  } catch (e) {
-    console.error('ICE_SERVERS is not valid JSON:', e.message);
-    process.exit(1);
-  }
-}
+const MAX_MESSAGE = 4096;       // same limit as ntfy.sh
+const KEEPALIVE_MS = 25000;     // SSE comment so proxies keep the stream open
+const STATIC = new Map([
+  ['/', 'index.html'],
+  ['/index.html', 'index.html'],
+  ['/check.html', 'check.html'],
+  ['/assets/app.js', 'assets/app.js'],
+  ['/assets/app.css', 'assets/app.css'],
+]);
+const TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8'};
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
+  'Access-Control-Allow-Headers': '*',
+};
 
 if (!fs.existsSync(CERT) || !fs.existsSync(KEY)) {
   console.error(`Missing TLS cert/key (${CERT}, ${KEY}).\n` +
-    'getUserMedia only works on a secure (HTTPS) origin. Run scripts/make-cert.sh <server-ip> first,\n' +
+    'Browsers only allow camera access and mixed requests from HTTPS. Run scripts/make-cert.sh <server-ip> first,\n' +
     'or pass --cert/--key for a certificate the Desk Pro trusts.');
   process.exit(1);
 }
 
-const TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json',
-  '.png': 'image/png',
-  '.svg': 'image/svg+xml',
-};
+const topics = new Map(); // topic -> Set(res)
 
-// room name -> Map(peerId -> SSE response)
-const rooms = new Map();
-
-function send(res, msg) {
-  res.write(`data: ${JSON.stringify(msg)}\n\n`);
+function sse(res, event, data) {
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
-function validName(s) {
-  return typeof s === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(s);
-}
-
-function handleEvents(req, res, room, id) {
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream',
-    'Cache-Control': 'no-cache',
-    'Connection': 'keep-alive',
-  });
-  const peers = rooms.get(room) || new Map();
-  if (peers.size >= 2 && !peers.has(id)) {
-    send(res, {type: 'full'});
-    res.end();
-    return;
-  }
-  const others = [...peers.keys()].filter(p => p !== id);
-  peers.set(id, res);
-  rooms.set(room, peers);
-  // The newcomer is the "polite" peer in perfect negotiation.
-  send(res, {type: 'joined', peers: others, polite: others.length > 0});
-  for (const p of others) send(peers.get(p), {type: 'peer-joined', id});
-  console.log(`[${room}] ${id} joined (${peers.size}/2)`);
-
+function subscribe(req, res, topic) {
+  res.writeHead(200, Object.assign({'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache'}, CORS));
+  sse(res, 'open', {id: crypto.randomUUID(), time: Math.floor(Date.now() / 1000), event: 'open', topic});
+  const subs = topics.get(topic) || new Set();
+  subs.add(res);
+  topics.set(topic, subs);
   const keepalive = setInterval(() => res.write(': keepalive\n\n'), KEEPALIVE_MS);
   req.on('close', () => {
     clearInterval(keepalive);
-    if (peers.get(id) !== res) return;
-    peers.delete(id);
-    for (const other of peers.values()) send(other, {type: 'peer-left', id});
-    if (peers.size === 0) rooms.delete(room);
-    console.log(`[${room}] ${id} left (${peers.size}/2)`);
+    subs.delete(res);
+    if (subs.size === 0) topics.delete(topic);
   });
 }
 
-function handleSend(req, res, room, id) {
-  let body = '';
-  req.on('data', chunk => {
-    body += chunk;
-    if (body.length > 256 * 1024) req.destroy(); // SDP is a few KB; refuse junk
+function publish(req, res, topic) {
+  const chunks = [];
+  let size = 0;
+  req.on('data', c => {
+    size += c.length;
+    if (size > MAX_MESSAGE) {
+      res.writeHead(413, CORS).end('message too large');
+      req.destroy();
+    } else {
+      chunks.push(c);
+    }
   });
   req.on('end', () => {
-    let msg;
-    try {
-      msg = JSON.parse(body);
-    } catch {
-      res.writeHead(400).end('bad json');
-      return;
-    }
-    const peers = rooms.get(room);
-    if (!peers || !peers.has(id)) {
-      res.writeHead(409).end('not in room');
-      return;
-    }
-    let delivered = 0;
-    for (const [p, out] of peers) {
-      if (p !== id) {
-        send(out, {...msg, from: id});
-        delivered++;
-      }
-    }
-    res.writeHead(200, {'Content-Type': 'application/json'}).end(JSON.stringify({delivered}));
-  });
-}
-
-function serveStatic(req, res, pathname) {
-  const rel = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
-  const file = path.normalize(path.join(PUBLIC, rel));
-  if (!file.startsWith(PUBLIC + path.sep)) {
-    res.writeHead(403).end();
-    return;
-  }
-  fs.readFile(file, (err, data) => {
-    if (err) {
-      res.writeHead(404).end('not found');
-      return;
-    }
-    res.writeHead(200, {
-      'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream',
-      'Cache-Control': 'no-cache',
-    });
-    res.end(data);
+    if (res.headersSent) return;
+    const msg = {id: crypto.randomUUID(), time: Math.floor(Date.now() / 1000), event: 'message', topic, message: Buffer.concat(chunks).toString('utf8')};
+    const subs = topics.get(topic);
+    if (subs) for (const s of subs) sse(s, 'message', msg);
+    res.writeHead(200, Object.assign({'Content-Type': 'application/json'}, CORS)).end(JSON.stringify(msg));
   });
 }
 
 const server = https.createServer({cert: fs.readFileSync(CERT), key: fs.readFileSync(KEY)}, (req, res) => {
-  const url = new URL(req.url, 'https://localhost');
-  const room = url.searchParams.get('room');
-  const id = url.searchParams.get('id');
-
-  if (url.pathname === '/config.json') {
-    res.writeHead(200, {'Content-Type': 'application/json', 'Cache-Control': 'no-cache'});
-    res.end(JSON.stringify({iceServers}));
-  } else if (url.pathname.startsWith('/signal/')) {
-    if (!validName(room) || !validName(id)) {
-      res.writeHead(400).end('room and id must be 1-64 chars of A-Z a-z 0-9 _ -');
-    } else if (url.pathname === '/signal/events' && req.method === 'GET') {
-      handleEvents(req, res, room, id);
-    } else if (url.pathname === '/signal/send' && req.method === 'POST') {
-      handleSend(req, res, room, id);
-    } else {
-      res.writeHead(404).end();
-    }
-  } else if (req.method === 'GET') {
-    serveStatic(req, res, url.pathname);
-  } else {
-    res.writeHead(405).end();
+  const {pathname} = new URL(req.url, 'https://localhost');
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, CORS).end();
+    return;
   }
+  if (req.method === 'GET' && STATIC.has(pathname)) {
+    const file = path.join(__dirname, STATIC.get(pathname));
+    fs.readFile(file, (err, data) => {
+      if (err) {
+        res.writeHead(404).end('not found');
+        return;
+      }
+      res.writeHead(200, {'Content-Type': TYPES[path.extname(file)], 'Cache-Control': 'no-cache'}).end(data);
+    });
+    return;
+  }
+  const sub = /^\/([A-Za-z0-9_-]{1,64})\/sse$/.exec(pathname);
+  if (req.method === 'GET' && sub) {
+    subscribe(req, res, sub[1]);
+    return;
+  }
+  const pub = /^\/([A-Za-z0-9_-]{1,64})$/.exec(pathname);
+  if ((req.method === 'POST' || req.method === 'PUT') && pub) {
+    publish(req, res, pub[1]);
+    return;
+  }
+  res.writeHead(404, CORS).end('not found');
 });
 
 server.listen(PORT, () => {
-  console.log(`deskpro-webcall on https://0.0.0.0:${PORT}  (ICE servers: ${iceServers.length || 'none, LAN only'})`);
+  console.log(`deskpro-webcall relay on https://0.0.0.0:${PORT}  (open https://<this-ip>:${PORT}/?signal=https://<this-ip>:${PORT})`);
 });

@@ -10,10 +10,16 @@
  * The topic is a hash of the room ID, and every message is AES-GCM encrypted
  * with a key derived from the room ID, so the relay (which caches messages)
  * only ever sees ciphertext. Messages are split into <=3000-char chunks
- * because ntfy turns bodies over 4096 bytes into file attachments.
+ * because ntfy turns bodies over 4096 bytes into file attachments. No
+ * compression: CompressionStream('deflate-raw') throws on Chromium < 103,
+ * which may be what the RoomOS WebEngine runs.
+ *
+ * The relay echoes our own messages back to us; that echo is the proof that
+ * signaling actually works end to end, and its absence is reported on screen.
  *
  * Call setup is non-trickle and glare-free:
- *   1. each side announces itself with "hello"; whoever hears a fresh hello replies once;
+ *   1. each side announces itself with "hello" (repeated with backoff while
+ *      alone); whoever hears a fresh hello replies once;
  *   2. the side with the lower random id sends the offer (ICE candidates included);
  *   3. the other side answers. "bye" on hang-up.
  *
@@ -21,9 +27,13 @@
  */
 'use strict';
 
+const APP_VERSION = '3';         // keep in step with ?v= in index.html (cache busting)
+const WIRE = 'dpwc3';            // message prefix; bump when the wire format changes
 const CHUNK_CHARS = 3000;
 const GATHER_TIMEOUT_MS = 4000;
 const STATS_INTERVAL_MS = 1000;
+const ECHO_TIMEOUT_MS = 8000;    // own message not back from the relay by then = delivery broken
+const HELLO_BACKOFF_MS = [3000, 6000, 12000, 24000, 30000];
 const LOG_MAX = 80;
 
 const params = new URLSearchParams(location.search);
@@ -50,6 +60,12 @@ let statsTimer = null;
 let prevStats = new Map();   // stat id -> {bytes, timestamp} for bitrate
 let lastStats = [];          // rendered rows from the latest getStats
 const partials = new Map();  // message id -> {parts[], got}
+const sentAt = new Map();    // our message ids -> send time, to detect the relay echo
+let relayState = 'unverified'; // 'unverified' | 'ok' | 'no echo'
+let echoTimer = null;
+let helloTimer = null;
+let helloCount = 0;
+let warnedVersion = false;
 
 // ---------- small helpers ----------
 
@@ -101,7 +117,7 @@ function setStatus(text, kind) {
   ui.status.className = 'pill' + (kind ? ' ' + kind : '');
 }
 
-// ---------- crypto: room ID -> topic + key; encrypt/compress messages ----------
+// ---------- crypto: room ID -> topic + key; encrypt messages ----------
 
 async function deriveRoom(roomId) {
   const enc = new TextEncoder();
@@ -113,21 +129,13 @@ async function deriveRoom(roomId) {
   return {topic: 'dpwc-' + hex(digest).slice(0, 32), key: aes};
 }
 
-async function pipeBytes(bytes, transform) {
-  const stream = new Blob([bytes]).stream().pipeThrough(transform);
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+// Short code both screens show, so a room ID typo is visible at a glance.
+function roomCode() {
+  return topic ? topic.slice(5, 9).toUpperCase() : '-';
 }
 
 async function seal(obj) {
-  let body = new TextEncoder().encode(JSON.stringify(obj));
-  let flag = 0;
-  if (window.CompressionStream) {
-    body = await pipeBytes(body, new CompressionStream('deflate-raw'));
-    flag = 1;
-  }
-  const plain = new Uint8Array(body.length + 1);
-  plain[0] = flag;
-  plain.set(body, 1);
+  const plain = new TextEncoder().encode(JSON.stringify(obj));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-GCM', iv}, key, plain));
   const out = new Uint8Array(12 + ct.length);
@@ -138,10 +146,8 @@ async function seal(obj) {
 
 async function unseal(str) {
   const data = unb64(str);
-  const plain = new Uint8Array(await crypto.subtle.decrypt({name: 'AES-GCM', iv: data.subarray(0, 12)}, key, data.subarray(12)));
-  let body = plain.subarray(1);
-  if (plain[0] === 1) body = await pipeBytes(body, new DecompressionStream('deflate-raw'));
-  return JSON.parse(new TextDecoder().decode(body));
+  const plain = await crypto.subtle.decrypt({name: 'AES-GCM', iv: data.subarray(0, 12)}, key, data.subarray(12));
+  return JSON.parse(new TextDecoder().decode(plain));
 }
 
 // ---------- signaling over the relay ----------
@@ -151,19 +157,55 @@ async function send(obj) {
   const sealed = await seal(msg);
   const mid = hex(crypto.getRandomValues(new Uint8Array(4)));
   const n = Math.ceil(sealed.length / CHUNK_CHARS);
+  sentAt.set(mid, performance.now());
   for (let i = 0; i < n; i++) {
-    const res = await fetch(`${SIGNAL}/${topic}`, {method: 'POST', body: `dpwc1|${mid}|${i}|${n}|${sealed.slice(i * CHUNK_CHARS, (i + 1) * CHUNK_CHARS)}`});
+    const res = await fetch(`${SIGNAL}/${topic}`, {method: 'POST', body: `${WIRE}|${mid}|${i}|${n}|${sealed.slice(i * CHUNK_CHARS, (i + 1) * CHUNK_CHARS)}`});
     if (!res.ok) throw new Error(`relay POST ${res.status} ${res.statusText}`);
   }
   log(`sent ${msg.type}${msg.to ? ' to ' + msg.to : ''} (${sealed.length} chars, ${n} chunk${n > 1 ? 's' : ''})`);
+  if (relayState !== 'ok' && !echoTimer) {
+    echoTimer = setTimeout(() => {
+      echoTimer = null;
+      if (relayState === 'ok' || !es) return;
+      relayState = 'no echo';
+      showError(`The relay accepted our messages but never delivered them back (${ECHO_TIMEOUT_MS / 1000} s). ` +
+        'Something between this device and the relay is blocking or buffering the event stream (proxy/firewall). ' +
+        'Try another network, or a self-hosted relay with ?signal=.');
+      setStatus('Signaling not delivering', 'error');
+      renderDiag();
+    }, ECHO_TIMEOUT_MS);
+  }
 }
 
 function sendSafe(obj) {
-  send(obj).catch(e => showError(`Signaling send failed (${obj.type}): ${e.message}`, e));
+  send(obj).catch(e => {
+    showError(`Signaling send failed (${obj.type}): ${e.name || 'Error'}: ${e.message}`, e);
+    setStatus('Signaling send failed', 'error');
+  });
+}
+
+function waitingStatus() {
+  if (peerId || !es) return;
+  if (relayState === 'ok') setStatus(`Waiting for the other side (room code ${roomCode()})`, 'warn');
+  else if (relayState === 'unverified') setStatus('Checking signaling...', 'warn');
+}
+
+// While alone in the room, repeat the hello with backoff so one lost message can't strand both sides.
+function scheduleHello() {
+  clearTimeout(helloTimer);
+  if (peerId || !es) return;
+  const delay = HELLO_BACKOFF_MS[Math.min(helloCount, HELLO_BACKOFF_MS.length - 1)];
+  helloTimer = setTimeout(() => {
+    if (peerId || !es || signalState !== 'open') return;
+    helloCount++;
+    sendSafe({type: 'hello'});
+    scheduleHello();
+  }, delay);
 }
 
 function openSignaling() {
   signalState = 'connecting';
+  setStatus('Connecting to signaling relay...', 'warn');
   es = new EventSource(`${SIGNAL}/${topic}/sse`);
   es.onopen = e => {
     // ntfy also sends a server event named "open", which lands here too; act only on the real connect.
@@ -171,11 +213,15 @@ function openSignaling() {
     signalState = 'open';
     log(`signaling connected (${SIGNAL})`);
     sendSafe({type: 'hello'});
+    helloCount = 0;
+    scheduleHello();
+    waitingStatus();
     renderDiag();
   };
   es.onerror = () => {
     signalState = es && es.readyState === EventSource.CLOSED ? 'closed (error)' : 'reconnecting';
     log(`signaling ${signalState}`, true);
+    if (!pc || pc.connectionState !== 'connected') setStatus(`Signaling relay ${signalState}`, 'error');
     renderDiag();
   };
   es.onmessage = e => {
@@ -190,9 +236,28 @@ function openSignaling() {
 }
 
 function onWire(text) {
-  const m = /^dpwc1\|([0-9a-f]{8})\|(\d+)\|(\d+)\|(.*)$/s.exec(text);
+  const prefix = text.slice(0, text.indexOf('|'));
+  if (/^dpwc\d+$/.test(prefix) && prefix !== WIRE) {
+    if (!warnedVersion) {
+      warnedVersion = true;
+      showError(`The other side runs a different version of this page (${prefix}, this is ${WIRE}). Reload the page on both devices.`);
+    }
+    return;
+  }
+  const m = new RegExp('^' + WIRE + '\\|([0-9a-f]{8})\\|(\\d+)\\|(\\d+)\\|([\\s\\S]*)$').exec(text);
   if (!m) return;
   const [, mid, iStr, nStr, part] = m;
+  if (sentAt.has(mid)) {                 // our own message came back: the relay works end to end
+    if (relayState !== 'ok') {
+      relayState = 'ok';
+      clearTimeout(echoTimer);
+      echoTimer = null;
+      log(`relay delivery confirmed (own message echoed back in ${Math.round(performance.now() - sentAt.get(mid))} ms)`);
+      waitingStatus();
+      renderDiag();
+    }
+    return; // ids stay in sentAt so later chunks of the same message are skipped too
+  }
   const i = Number(iStr), n = Number(nStr);
   if (!(n >= 1 && n <= 50 && i < n)) return;
   let entry = partials.get(mid);
@@ -205,7 +270,7 @@ function onWire(text) {
   partials.delete(mid);
   unseal(entry.parts.join(''))
     .then(onSignal)
-    .catch(() => log('ignored a relay message that does not decrypt with this room ID'));
+    .catch(e => showError(`Could not read a signaling message (${e.name || 'Error'}: ${e.message})`, e));
 }
 
 async function onSignal(msg) {
@@ -233,6 +298,7 @@ function onHello(msg) {
   }
   if (peerId && peerId !== msg.from) closePeer();   // previous peer is gone; start over with the new one
   peerId = msg.from;
+  clearTimeout(helloTimer);
   if (!msg.reply) sendSafe({type: 'hello', to: msg.from, reply: true});
   if (!pc && myId < peerId) {
     startOffer().catch(e => showError(`Creating offer failed: ${e.message}`, e));
@@ -267,7 +333,9 @@ function onBye(msg) {
   if (msg.from !== peerId) return;
   closePeer();
   peerId = null;
-  setStatus('Other side hung up. Waiting...', 'warn');
+  setStatus(`Other side hung up. Waiting (room code ${roomCode()})`, 'warn');
+  helloCount = 0;
+  scheduleHello();
 }
 
 // ---------- peer connection ----------
@@ -426,10 +494,12 @@ function renderDiag() {
   };
   const rows = [
     ['§', 'Session'],
-    ['Room', room || '-'],
+    ['App version', APP_VERSION],
+    ['Room', room ? `${room} (code ${roomCode()})` : '-'],
     ['My id', myId],
     ['Peer id', peerId || '-'],
     ['Signaling', `${signalState} via ${SIGNAL}`],
+    ['Relay delivery', es ? relayState : '-'],
     ['Topic', topic || '-'],
     ['ICE servers', ICE_SERVERS.length ? ICE_SERVERS.map(s => [].concat(s.urls).join(',')).join(' ') : 'none'],
     ['§', 'Local media'],
@@ -478,13 +548,14 @@ function checkSupport() {
   if (!window.EventSource) missing.push('EventSource');
   if (!window.crypto || !crypto.subtle) missing.push('WebCrypto');
   if (missing.length) showError('This browser is missing: ' + missing.join(', '));
-  if (!window.CompressionStream) log('CompressionStream not available: sending signaling uncompressed');
   return missing.length === 0;
 }
 
 async function join() {
   ui.errors.textContent = '';
-  const id = ui.room.value.trim();
+  // Case-insensitive: on-screen keyboards like to capitalise the first letter.
+  const id = ui.room.value.trim().toLowerCase();
+  ui.room.value = id;
   if (id.length < 6) {
     showError('Room ID needs at least 6 characters (it is also the encryption key for signaling).');
     return;
@@ -502,8 +573,7 @@ async function join() {
     hangup(false);
     return;
   }
-  log(`joined room; my id ${myId}`);
-  setStatus('Waiting for the other side...', 'warn');
+  log(`joined room (code ${roomCode()}); my id ${myId}`);
   openSignaling();
   renderDiag();
 }
@@ -518,6 +588,12 @@ function hangup(sayBye) {
   }
   signalState = 'closed';
   partials.clear();
+  sentAt.clear();
+  relayState = 'unverified';
+  clearTimeout(echoTimer);
+  echoTimer = null;
+  clearTimeout(helloTimer);
+  warnedVersion = false;
   if (localStream) {
     localStream.getTracks().forEach(t => t.stop()); // release the Desk Pro camera
     localStream = null;
@@ -548,5 +624,7 @@ ui.diagToggle.addEventListener('click', () => {
 window.addEventListener('pagehide', () => { if (peerId && es) hangup(true); });
 
 ui.room.value = params.get('room') || '';
+document.getElementById('version').textContent = 'v' + APP_VERSION;
+log(`page loaded, version ${APP_VERSION}`);
 if (!checkSupport()) ui.join.disabled = true;
 renderDiag();

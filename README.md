@@ -37,9 +37,15 @@ Use headphones on the laptop. The two devices in one room will feed back otherwi
   - **Every message is encrypted** (AES-GCM, with the key derived from the room ID by PBKDF2). ntfy.sh keeps
     messages for about 12 hours, but all it ever sees is unreadable ciphertext. The room ID is effectively a
     password, so make it hard to guess.
-  - Messages are compressed and split into chunks of up to 3000 characters, because ntfy.sh turns
-    message bodies over 4096 bytes into file attachments.
-- **Call setup** has no collisions: each side announces itself with `hello`, the side with the lower random
+  - Messages are split into chunks of up to 3000 characters, because ntfy.sh turns message bodies over
+    4096 bytes into file attachments. They are not compressed, because `CompressionStream('deflate-raw')`
+    throws an error on Chromium older than 103, which the RoomOS WebEngine may be running.
+  - **Relay check:** the relay sends each side's own messages back to it. Getting that echo proves signaling
+    works end to end; if it doesn't arrive, the page says so on screen.
+  - Room IDs are **case-insensitive**, and both screens show a 4-character **room code** derived from the
+    room ID. If the codes differ, the room IDs differ.
+- **Call setup** has no collisions: each side announces itself with `hello`, repeated with growing gaps
+  while it is alone in the room. The side with the lower random
   id sends the offer, and the other side answers. Offers and answers include their ICE candidates
   (non-trickle), so a call takes about 4 relay messages per side. A `bye` goes out on hang-up.
 - **Room limit:** two people per room. A third person is ignored while a call is live, and that shows in the event log.
@@ -67,7 +73,10 @@ because the Desk Pro has no visible console.
 
 | What you see | Likely cause |
 | --- | --- |
-| Stuck on "Waiting for the other side..." | Different room IDs, or the relay is blocked: check that "Signaling" says `open` on both sides |
+| "Waiting for the other side (room code XXXX)" on both | The room codes differ, so the room IDs differ. The relay itself is working |
+| Stuck on "Checking signaling..." or "Signaling not delivering" | The relay is reachable but its event stream doesn't reach this device (a proxy or firewall buffers or blocks it). Try another network, or a self-hosted relay |
+| "Signaling send failed" | This device can't POST to the relay: it's blocked, or the error text says why |
+| "different version of this page" | One device still has an old cached copy. Reload both. The version number is in the top-right corner |
 | "Failed: no media path" | The two devices can't reach each other directly. Add a TURN server (`?turn=`), or check firewalls between the Desk Pro VLAN and the laptop |
 | Selected pair shows `relay` | Media is going through TURN (it works, but adds latency) |
 | Selected pair shows `.local` addresses | The browser hid its real IP behind an mDNS name. Firefox does this. Across subnets, the Desk Pro may not resolve it; STUN or TURN gives other candidates |

@@ -9,7 +9,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Web call</title>
-  <link rel="stylesheet" href="assets/app.css">
+  <link rel="stylesheet" href="assets/app.css?v=3">
   <script>
     // Installed before app.js so even a load/parse failure shows on screen
     // (the Desk Pro has no visible console).
@@ -23,6 +23,7 @@
   <header>
     <h1>Web call</h1>
     <span id="status" class="pill">Idle</span>
+    <span id="version" class="version"></span>
   </header>
 
   <main>
@@ -51,6 +52,6 @@
     <button id="diagToggle" class="secondary">Diagnostics</button>
   </footer>
 
-  <script src="assets/app.js"></script>
+  <script src="assets/app.js?v=3"></script>
 </body>
 </html>

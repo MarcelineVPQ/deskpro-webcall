@@ -126,3 +126,5 @@ button.danger { background: var(--danger); border-color: var(--danger); }
 button.secondary { background: var(--surface-2); color: var(--text); border-color: var(--border); }
 button:disabled { opacity: 0.4; }
 input { flex: 1; min-width: 12em; max-width: 24em; background: var(--surface); color: var(--text); }
+
+.version { margin-left: auto; color: var(--muted); font-size: 16px; }

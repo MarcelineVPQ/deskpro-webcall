@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<!--
+ *  Based on the WebRTC samples getUserMedia demo
+ *  (https://github.com/webrtc/samples/tree/gh-pages/src/content/getusermedia/gum).
+ *  Copyright (c) 2015 The WebRTC project authors. All Rights Reserved.
+ *  Use of this source code is governed by a BSD-style license
+ *  that can be found in LICENSE-webrtc-samples.md.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Web call</title>
+  <link rel="stylesheet" href="css/main.css">
+</head>
+<body>
+<main id="container">
+  <header>
+    <h1>Web call</h1>
+    <p id="status" role="status">Camera off</p>
+  </header>
+
+  <section id="videos">
+    <figure>
+      <video id="remote" autoplay playsinline></video>
+      <figcaption>Remote</figcaption>
+    </figure>
+    <figure class="self">
+      <video id="local" autoplay playsinline muted></video>
+      <figcaption>You</figcaption>
+    </figure>
+  </section>
+
+  <section id="controls">
+    <button id="startCamera">Open camera</button>
+    <label for="room">Room</label>
+    <input id="room" value="boardroom" maxlength="64" pattern="[A-Za-z0-9_-]{1,64}" autocomplete="off">
+    <button id="call" disabled>Call</button>
+    <button id="hangup" disabled>Hang up</button>
+    <button id="mute" disabled>Mute</button>
+  </section>
+
+  <div id="errorMsg" role="alert"></div>
+</main>
+<script src="js/main.js"></script>
+</body>
+</html>

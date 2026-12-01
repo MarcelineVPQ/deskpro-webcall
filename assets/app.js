@@ -14,6 +14,13 @@
  * compression: CompressionStream('deflate-raw') throws on Chromium < 103,
  * which may be what the RoomOS WebEngine runs.
  *
+ * Transport: EventSource on {signal}/{topic}/sse. If that keeps failing
+ * before it ever connects, the page checks {signal}/v1/health: unreachable
+ * means the relay is blocked on this network (reported on screen); reachable
+ * means only streaming is broken, so it falls back to polling
+ * {signal}/{topic}/json?poll=1&since=<unix s> (deduplicated by message id).
+ * ?transport=poll forces polling.
+ *
  * The relay echoes our own messages back to us; that echo is the proof that
  * signaling actually works end to end, and its absence is reported on screen.
  *
@@ -23,17 +30,22 @@
  *   2. the side with the lower random id sends the offer (ICE candidates included);
  *   3. the other side answers. "bye" on hang-up.
  *
- * URL options: ?room=ID  ?signal=URL  ?stun=url1,url2|none  ?turn=url&user=U&pass=P
+ * URL options: ?room=ID  ?signal=URL  ?stun=url1,url2|none  ?turn=url&user=U&pass=P  ?transport=poll
  */
 'use strict';
 
-const APP_VERSION = '3';         // keep in step with ?v= in index.html (cache busting)
+const APP_VERSION = '4';         // keep in step with ?v= in index.html (cache busting)
 const WIRE = 'dpwc3';            // message prefix; bump when the wire format changes
 const CHUNK_CHARS = 3000;
 const GATHER_TIMEOUT_MS = 4000;
 const STATS_INTERVAL_MS = 1000;
 const ECHO_TIMEOUT_MS = 8000;    // own message not back from the relay by then = delivery broken
 const HELLO_BACKOFF_MS = [3000, 6000, 12000, 24000, 30000];
+const STREAM_FAILS_BEFORE_PROBE = 2;  // EventSource errors before first open -> run the health probe
+const POLL_MS = 2500;                 // polling interval while setting up a call
+const POLL_IN_CALL_MS = 5000;         // only "bye" is expected once connected
+const POLL_MAX_MS = 30000;            // ceiling when the relay rate-limits (HTTP 429)
+const POLL_OVERLAP_S = 10;            // re-ask for this many seconds; ntfy's cache can land late/out of order
 const LOG_MAX = 80;
 
 const params = new URLSearchParams(location.search);
@@ -50,7 +62,15 @@ const ui = {
 const myId = hex(crypto.getRandomValues(new Uint8Array(4)));
 let localStream = null;
 let pc = null;
-let es = null;
+let joined = false;          // signaling session active (any transport)
+let transport = null;        // 'stream' | 'poll'
+let es = null;               // EventSource when transport === 'stream'
+let streamFails = 0;
+let probed = false;
+let pollTimer = null;
+let pollDelay = POLL_MS;
+let pollSince = 0;           // unix seconds
+const seenIds = new Set();   // relay message ids already handled (polling)
 let peerId = null;
 let room = null;
 let topic = null;
@@ -166,7 +186,7 @@ async function send(obj) {
   if (relayState !== 'ok' && !echoTimer) {
     echoTimer = setTimeout(() => {
       echoTimer = null;
-      if (relayState === 'ok' || !es) return;
+      if (relayState === 'ok' || !joined) return;
       relayState = 'no echo';
       showError(`The relay accepted our messages but never delivered them back (${ECHO_TIMEOUT_MS / 1000} s). ` +
         'Something between this device and the relay is blocking or buffering the event stream (proxy/firewall). ' +
@@ -185,7 +205,7 @@ function sendSafe(obj) {
 }
 
 function waitingStatus() {
-  if (peerId || !es) return;
+  if (peerId || !joined) return;
   if (relayState === 'ok') setStatus(`Waiting for the other side (room code ${roomCode()})`, 'warn');
   else if (relayState === 'unverified') setStatus('Checking signaling...', 'warn');
 }
@@ -193,35 +213,51 @@ function waitingStatus() {
 // While alone in the room, repeat the hello with backoff so one lost message can't strand both sides.
 function scheduleHello() {
   clearTimeout(helloTimer);
-  if (peerId || !es) return;
+  if (peerId || !joined) return;
   const delay = HELLO_BACKOFF_MS[Math.min(helloCount, HELLO_BACKOFF_MS.length - 1)];
   helloTimer = setTimeout(() => {
-    if (peerId || !es || signalState !== 'open') return;
+    if (peerId || !joined || signalState !== 'open') return;
     helloCount++;
     sendSafe({type: 'hello'});
     scheduleHello();
   }, delay);
 }
 
+function signalingOpened(how) {
+  signalState = 'open';
+  log(`signaling connected (${how} via ${SIGNAL})`);
+  sendSafe({type: 'hello'});
+  helloCount = 0;
+  scheduleHello();
+  waitingStatus();
+  renderDiag();
+}
+
 function openSignaling() {
+  joined = true;
   signalState = 'connecting';
   setStatus('Connecting to signaling relay...', 'warn');
+  if (params.get('transport') === 'poll') startPolling('forced by ?transport=poll');
+  else startStream();
+}
+
+function startStream() {
+  transport = 'stream';
   es = new EventSource(`${SIGNAL}/${topic}/sse`);
   es.onopen = e => {
     // ntfy also sends a server event named "open", which lands here too; act only on the real connect.
     if (e.data !== undefined) return;
-    signalState = 'open';
-    log(`signaling connected (${SIGNAL})`);
-    sendSafe({type: 'hello'});
-    helloCount = 0;
-    scheduleHello();
-    waitingStatus();
-    renderDiag();
+    streamFails = 0;
+    signalingOpened('event stream');
   };
   es.onerror = () => {
+    const wasOpen = signalState === 'open';
     signalState = es && es.readyState === EventSource.CLOSED ? 'closed (error)' : 'reconnecting';
-    log(`signaling ${signalState}`, true);
+    log(`signaling event stream ${signalState}`, true);
     if (!pc || pc.connectionState !== 'connected') setStatus(`Signaling relay ${signalState}`, 'error');
+    // An HTTP error response makes EventSource give up at once (CLOSED); a network error makes it retry.
+    const closed = es && es.readyState === EventSource.CLOSED;
+    if (!wasOpen && (closed || ++streamFails >= STREAM_FAILS_BEFORE_PROBE) && !probed) probeRelay();
     renderDiag();
   };
   es.onmessage = e => {
@@ -233,6 +269,88 @@ function openSignaling() {
     }
     if (evt.event === 'message' && typeof evt.message === 'string') onWire(evt.message);
   };
+}
+
+// The event stream will not connect: find out whether the relay is reachable at all.
+async function probeRelay() {
+  probed = true;
+  const url = `${SIGNAL}/v1/health`;
+  log(`event stream keeps failing; checking ${url}`);
+  let res, body;
+  try {
+    res = await fetch(url, {cache: 'no-store'});
+    body = await res.text();
+  } catch (e) {
+    if (!joined) return;
+    showError(`This device cannot reach the signaling relay ${SIGNAL} at all (${e.name}: ${e.message}). ` +
+      'It is most likely blocked by a firewall or web filter on this network. Ask for it to be allowed, ' +
+      'or use a relay this network can reach with ?signal=.');
+    setStatus('Signaling relay blocked', 'error');
+    return;
+  }
+  if (!joined) return;
+  let healthy = false;
+  try {
+    healthy = JSON.parse(body).healthy === true;
+  } catch { /* not JSON: probably a filter's block page */ }
+  if (!res.ok || !healthy) {
+    showError(`The relay health check got HTTP ${res.status} and ${healthy ? 'a healthy answer' : 'not a relay answer'} ` +
+      `(first bytes: ${JSON.stringify(body.slice(0, 80))}). A web filter or proxy is probably intercepting ${SIGNAL}.`);
+    setStatus('Signaling relay blocked', 'error');
+    return;
+  }
+  startPolling('relay reachable, but its event stream does not work from this device');
+}
+
+function startPolling(reason) {
+  if (es) {
+    es.close();
+    es = null;
+  }
+  transport = 'poll';
+  pollDelay = POLL_MS;
+  pollSince = Math.floor(Date.now() / 1000) - POLL_OVERLAP_S;
+  log(`switching to polling: ${reason}`);
+  pollOnce(true);
+}
+
+async function pollOnce(first) {
+  if (!joined || transport !== 'poll') return;
+  try {
+    const res = await fetch(`${SIGNAL}/${topic}/json?poll=1&since=${pollSince}`, {cache: 'no-store'});
+    if (res.status === 429) {
+      pollDelay = Math.min(pollDelay * 2, POLL_MAX_MS);
+      log(`relay rate limit (HTTP 429): polling every ${pollDelay / 1000} s`, true);
+    } else if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    } else {
+      let newest = pollSince;
+      for (const line of (await res.text()).split('\n')) {
+        if (!line.trim()) continue;
+        let evt;
+        try {
+          evt = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (evt.event !== 'message' || typeof evt.message !== 'string' || seenIds.has(evt.id)) continue;
+        seenIds.add(evt.id);
+        if (evt.time > newest) newest = evt.time;
+        onWire(evt.message);
+      }
+      pollSince = Math.max(pollSince, newest - POLL_OVERLAP_S);
+      const inCall = pc && pc.connectionState === 'connected';
+      pollDelay = inCall ? POLL_IN_CALL_MS : POLL_MS;
+      if (first || signalState !== 'open') signalingOpened('polling');
+    }
+  } catch (e) {
+    if (!joined) return;
+    signalState = 'poll failing';
+    log(`signaling poll failed: ${e.message}`, true);
+    if (!pc || pc.connectionState !== 'connected') setStatus('Signaling relay poll failing', 'error');
+    renderDiag();
+  }
+  if (joined && transport === 'poll') pollTimer = setTimeout(() => pollOnce(false), pollDelay);
 }
 
 function onWire(text) {
@@ -499,7 +617,8 @@ function renderDiag() {
     ['My id', myId],
     ['Peer id', peerId || '-'],
     ['Signaling', `${signalState} via ${SIGNAL}`],
-    ['Relay delivery', es ? relayState : '-'],
+    ['Transport', transport ? (transport === 'poll' ? `polling every ${pollDelay / 1000} s` : 'event stream') : '-'],
+    ['Relay delivery', joined ? relayState : '-'],
     ['Topic', topic || '-'],
     ['ICE servers', ICE_SERVERS.length ? ICE_SERVERS.map(s => [].concat(s.urls).join(',')).join(' ') : 'none'],
     ['§', 'Local media'],
@@ -579,13 +698,20 @@ async function join() {
 }
 
 function hangup(sayBye) {
-  if (sayBye !== false && peerId && es) sendSafe({type: 'bye', to: peerId});
+  if (sayBye !== false && peerId && joined) sendSafe({type: 'bye', to: peerId});
   closePeer();
   peerId = null;
+  joined = false;
   if (es) {
     es.close();
     es = null;
   }
+  clearTimeout(pollTimer);
+  pollTimer = null;
+  transport = null;
+  streamFails = 0;
+  probed = false;
+  seenIds.clear();
   signalState = 'closed';
   partials.clear();
   sentAt.clear();
@@ -621,7 +747,7 @@ ui.diagToggle.addEventListener('click', () => {
   ui.diag.hidden = !ui.diag.hidden;
   renderDiag();
 });
-window.addEventListener('pagehide', () => { if (peerId && es) hangup(true); });
+window.addEventListener('pagehide', () => { if (peerId && joined) hangup(true); });
 
 ui.room.value = params.get('room') || '';
 document.getElementById('version').textContent = 'v' + APP_VERSION;

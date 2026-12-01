@@ -4,13 +4,16 @@
 // The page uses https://ntfy.sh by default. Run this instead when ntfy.sh is
 // blocked by a firewall, or to keep signaling on your own network. It speaks
 // the subset of the ntfy protocol the page uses:
-//   GET  /<topic>/sse   Server-Sent Events: "open", then one "message" per publish
-//   POST /<topic>       publish the request body (text, max 4096 bytes)
+//   GET  /<topic>/sse                 Server-Sent Events: "open", then one "message" per publish
+//   GET  /<topic>/json?poll=1&since=S messages since unix time S, one JSON per line (polling fallback)
+//   POST /<topic>                     publish the request body (text, max 4096 bytes)
+//   GET  /v1/health                   {"healthy":true}
 // and also serves the page itself (index.html, check.html, assets/).
 //
 // Usage:
 //   scripts/make-cert.sh <server-ip>       # once; trust certs/ca.pem on the Desk Pro
 //   node server.js [--port 8443] [--cert certs/cert.pem] [--key certs/key.pem]
+//   (--break-sse makes /sse fail, for testing the page's polling fallback)
 // Then open https://<server-ip>:8443/?signal=https://<server-ip>:8443 on both clients
 // (or the GitHub Pages URL with the same ?signal= parameter).
 'use strict';
@@ -30,6 +33,9 @@ const CERT = arg('cert', path.join(__dirname, 'certs', 'cert.pem'));
 const KEY = arg('key', path.join(__dirname, 'certs', 'key.pem'));
 const MAX_MESSAGE = 4096;       // same limit as ntfy.sh
 const KEEPALIVE_MS = 25000;     // SSE comment so proxies keep the stream open
+const KEEP_MESSAGES = 200;      // per topic, for polling clients
+const KEEP_SECONDS = 15 * 60;
+const BREAK_SSE = process.argv.includes('--break-sse');
 const STATIC = new Map([
   ['/', 'index.html'],
   ['/index.html', 'index.html'],
@@ -52,6 +58,7 @@ if (!fs.existsSync(CERT) || !fs.existsSync(KEY)) {
 }
 
 const topics = new Map(); // topic -> Set(res)
+const history = new Map(); // topic -> recent messages, for polling
 
 function sse(res, event, data) {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -88,6 +95,10 @@ function publish(req, res, topic) {
     const msg = {id: crypto.randomUUID(), time: Math.floor(Date.now() / 1000), event: 'message', topic, message: Buffer.concat(chunks).toString('utf8')};
     const subs = topics.get(topic);
     if (subs) for (const s of subs) sse(s, 'message', msg);
+    const now = msg.time;
+    const kept = (history.get(topic) || []).filter(m => m.time > now - KEEP_SECONDS).slice(-(KEEP_MESSAGES - 1));
+    kept.push(msg);
+    history.set(topic, kept);
     res.writeHead(200, Object.assign({'Content-Type': 'application/json'}, CORS)).end(JSON.stringify(msg));
   });
 }
@@ -109,9 +120,24 @@ const server = https.createServer({cert: fs.readFileSync(CERT), key: fs.readFile
     });
     return;
   }
+  if (req.method === 'GET' && pathname === '/v1/health') {
+    res.writeHead(200, Object.assign({'Content-Type': 'application/json'}, CORS)).end('{"healthy":true}');
+    return;
+  }
   const sub = /^\/([A-Za-z0-9_-]{1,64})\/sse$/.exec(pathname);
   if (req.method === 'GET' && sub) {
+    if (BREAK_SSE) {
+      res.writeHead(503, CORS).end('event stream disabled (--break-sse)');
+      return;
+    }
     subscribe(req, res, sub[1]);
+    return;
+  }
+  const poll = /^\/([A-Za-z0-9_-]{1,64})\/json$/.exec(pathname);
+  if (req.method === 'GET' && poll) {
+    const since = Number(new URL(req.url, 'https://localhost').searchParams.get('since')) || 0;
+    const lines = (history.get(poll[1]) || []).filter(m => m.time >= since).map(m => JSON.stringify(m) + '\n');
+    res.writeHead(200, Object.assign({'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-cache'}, CORS)).end(lines.join(''));
     return;
   }
   const pub = /^\/([A-Za-z0-9_-]{1,64})$/.exec(pathname);
@@ -123,5 +149,6 @@ const server = https.createServer({cert: fs.readFileSync(CERT), key: fs.readFile
 });
 
 server.listen(PORT, () => {
+  if (BREAK_SSE) console.log('--break-sse: /sse returns 503 (testing the polling fallback)');
   console.log(`deskpro-webcall relay on https://0.0.0.0:${PORT}  (open https://<this-ip>:${PORT}/?signal=https://<this-ip>:${PORT})`);
 });

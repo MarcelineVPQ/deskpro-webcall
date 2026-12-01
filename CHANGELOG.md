@@ -3,10 +3,14 @@
 ## [Unreleased]
 
 ### Fixed
+- Desk Pro stuck on "signaling reconnecting": when the event stream never connects, the page checks the
+  relay's health and falls back to HTTP polling (or reports the relay as blocked on screen).
 - Calls stuck on "Waiting for the other side" when one browser lacks `CompressionStream('deflate-raw')`
   (Chromium < 103, possibly the RoomOS WebEngine): signaling is no longer compressed.
 
 ### Added
+- `?transport=poll`; `server.js` gains `/v1/health` and `/<topic>/json?poll=1&since=` plus `--break-sse` for tests.
+- `tests/run-e2e.sh poll|fallback` modes.
 - Relay delivery check (own message echoed back), with an on-screen error when signaling is not delivering.
 - Room code shown on both screens; room IDs are case-insensitive.
 - Hello re-announced with backoff while alone in the room.

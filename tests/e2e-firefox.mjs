@@ -71,8 +71,12 @@ try {
   console.log(`unmute: button="${au.mute}" audioEnabled=${JSON.stringify(au.audioEnabled)}`);
 
   await a.run(`document.getElementById('hangup').click();`);
-  await sleep(3000);
-  const [ha, hb] = await Promise.all([a.run(snapshot), b.run(snapshot)]);
+  let ha, hb;
+  for (let i = 0; i < 15; i++) {  // polling transport can take a few seconds to deliver "bye"
+    await sleep(1000);
+    [ha, hb] = await Promise.all([a.run(snapshot), b.run(snapshot)]);
+    if (hb.conn === null) break;
+  }
   console.log(`hangup: A status="${ha.status}" conn=${ha.conn} | B status="${hb.status}" conn=${hb.conn}`);
 } finally {
   await Promise.allSettled([a.quit(), b.quit()]);

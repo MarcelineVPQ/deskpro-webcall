@@ -8,6 +8,14 @@ for running as a web app on a Cisco Desk Pro (or any modern browser).
 - `server.js`: Node standard library only, no `npm install`. It serves `public/` over HTTPS and relays signaling (SDP and ICE candidates) between the two peers in a room. It uses Server-Sent Events plus POST, not WebSockets.
 - `scripts/make-cert.sh`: creates a local CA and a server certificate. `getUserMedia` needs HTTPS.
 
+## Camera check (GitHub Pages)
+
+https://marcelinevpq.github.io/deskpro-webcall/ serves `index.html` from the repo root. It's a single
+page that asks for the camera and mic as soon as it loads, shows the local preview, and prints any
+error on screen. Open it on the Desk Pro first to see whether the WebEngine exposes the camera and
+mic at all, before you set up the call server. You don't need your own certificate, because GitHub
+Pages already serves it over HTTPS.
+
 ## Run
 
 ```bash

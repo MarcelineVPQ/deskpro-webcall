@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<!--
+  Camera/mic check for the Cisco Desk Pro RoomOS WebEngine (GitHub Pages root).
+  Requests getUserMedia({video:true,audio:true}) on load, shows the local
+  preview, and prints every error on screen. Deliberately simple: one file,
+  no external scripts or styles, plain promises.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Camera check</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --text: #e8eaed;
+      --muted: #9aa0a6;
+      --ok: #66bb6a;
+      --error: #ef5350;
+      --button: #2e7d32;
+      --gap: 16px;
+      --font: system-ui, sans-serif;
+    }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 20px/1.4 var(--font); }
+    body { display: flex; flex-direction: column; gap: var(--gap); padding: var(--gap); box-sizing: border-box; }
+    h1 { margin: 0; font-size: 26px; }
+    #status { margin: 0; color: var(--muted); }
+    #status.ok { color: var(--ok); }
+    #video { flex: 1; min-height: 0; width: 100%; background: #000; object-fit: contain; }
+    #errors { color: var(--error); white-space: pre-wrap; margin: 0; }
+    button { min-height: 64px; padding: 0 32px; font: inherit; color: var(--text); background: var(--button); border: 0; border-radius: 10px; align-self: flex-start; }
+  </style>
+</head>
+<body>
+  <h1>Camera check</h1>
+  <p id="status">Requesting camera and microphone...</p>
+  <video id="video" autoplay playsinline muted></video>
+  <pre id="errors"></pre>
+  <button id="retry">Try again</button>
+
+  <script>
+    var statusEl = document.getElementById('status');
+    var errorsEl = document.getElementById('errors');
+    var video = document.getElementById('video');
+
+    function showError(text) {
+      errorsEl.textContent += text + '\n';
+    }
+
+    // Surface anything unexpected too, since the WebEngine has no visible console.
+    window.onerror = function (msg, src, line) {
+      showError('Script error: ' + msg + ' (line ' + line + ')');
+    };
+
+    function start() {
+      errorsEl.textContent = '';
+      statusEl.className = '';
+      statusEl.textContent = 'Requesting camera and microphone...';
+
+      if (!window.isSecureContext) {
+        statusEl.textContent = 'Blocked';
+        showError('Page is not a secure context (needs HTTPS), so getUserMedia is unavailable.');
+        return;
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        statusEl.textContent = 'Not supported';
+        showError('navigator.mediaDevices.getUserMedia is not available in this browser.');
+        return;
+      }
+
+      navigator.mediaDevices.getUserMedia({video: true, audio: true}).then(function (stream) {
+        if (video.srcObject) {
+          video.srcObject.getTracks().forEach(function (t) { t.stop(); });
+        }
+        video.srcObject = stream;
+        var v = stream.getVideoTracks()[0];
+        var a = stream.getAudioTracks()[0];
+        statusEl.className = 'ok';
+        statusEl.textContent = 'Camera: ' + (v ? v.label || 'on' : 'none') +
+          ' | Microphone: ' + (a ? a.label || 'on' : 'none');
+      }).catch(function (err) {
+        statusEl.textContent = 'Failed';
+        showError((err && err.name ? err.name : 'Error') + ': ' + (err && err.message ? err.message : String(err)));
+        if (err && err.name === 'NotAllowedError') {
+          showError('Permission was denied. On the Desk Pro, check the WebEngine camera/microphone settings.');
+        } else if (err && err.name === 'NotFoundError') {
+          showError('No camera or microphone was exposed to the web engine.');
+        } else if (err && err.name === 'NotReadableError') {
+          showError('The device is in use by something else (for example RoomOS itself).');
+        }
+      });
+    }
+
+    document.getElementById('retry').onclick = start;
+    start();
+  </script>
+</body>
+</html>

@@ -275,7 +275,11 @@
         var ws = new WebSocket(SIGNAL.replace(/^http/, 'ws') + '/' + topic + '/ws');
         ws.onopen = onOpen;
         ws.onmessage = function (e) { onData(String(e.data)); };
-        ws.onerror = function () { onError('error event (connection refused, blocked, or not supported by this relay)'); };
+        ws.onerror = function () {
+          onError(new URL(SIGNAL).origin === location.origin
+            ? 'not offered by server.js (expected; the call page does not use WebSocket)'
+            : 'error event (connection refused, blocked, or not supported by this relay)');
+        };
         ws.onclose = function (e) { onError('closed, code ' + e.code); };
         return ws;
       });
@@ -289,8 +293,13 @@
         v = ['warn', 'The relay is reachable, but this browser discards its normal responses (CORS). WebSocket plus no-CORS publishing works, so a WebSocket transport would get around it.'];
       } else if (r.reach) {
         v = ['error', 'The relay is reachable, but this browser discards its responses (CORS) and WebSocket does not work either. Use a relay that serves the page itself (README: "Relay on the work laptop").'];
+      } else if (new URL(SIGNAL).origin !== location.origin) {
+        v = ['error', 'Every request from this page to ' + SIGNAL + ' fails, including no-CORS and WebSocket. ' +
+          'If that URL opens fine as a page on this device, the browser refuses requests to other sites ' +
+          '(the Cisco Desk Pro WebEngine does this). Open this page from a relay that serves it itself ' +
+          '(README: "Relay on the work laptop"). Otherwise the network blocks it.'];
       } else {
-        v = ['error', 'The relay is not reachable from this device: blocked network, filter, or certificate problem.'];
+        v = ['error', 'The relay serving this page is not answering its own endpoints: is it an older server.js, or did it stop?'];
       }
       verdictEl.className = v[0];
       verdictEl.textContent = v[1];

@@ -7,8 +7,11 @@
   request now tells a blocked network apart from responses the browser discards (CORS).
 - Desk Pro stuck on "signaling reconnecting": when the event stream never connects, the page checks the
   relay's health and falls back to HTTP polling (or reports the relay as blocked on screen).
-- Calls stuck on "Waiting for the other side" when one browser lacks `CompressionStream('deflate-raw')`
-  (Chromium < 103, possibly the RoomOS WebEngine): signaling is no longer compressed.
+- The Desk Pro could not signal through ntfy.sh. Measured cause: its WebEngine (Chromium 134) refuses every
+  request from a page to another site, while it opens the same URLs as pages. The work-laptop relay serves the
+  page itself, so all requests stay on one site. The check page and the call page now say exactly this.
+  (An earlier guess, missing `CompressionStream('deflate-raw')` support, was wrong: Chromium 134 supports it.
+  Signaling stays uncompressed.)
 
 ### Added
 - `check.html` is now a full device check: camera/mic plus relay tests (normal vs no-CORS requests, publish,

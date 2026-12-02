@@ -182,7 +182,7 @@ server.listen(PORT, () => {
     for (const ip of ips) {
       const base = `https://${ip}:${PORT}`;
       console.log(`If the Desk Pro reaches this laptop as ${ip}:`);
-      console.log(`  check:    ${base}/v1/health   (should show {"healthy":true})`);
+      console.log(`  check:    ${base}/check.html?signal=${base}   (camera + relay tests; verdict should be green)`);
       console.log(`  call:     ${base}/?signal=${base}`);
       console.log(`  Desk Pro: xCommand UserInterface WebView Display Url: "${base}/?signal=${base}"\n`);
     }

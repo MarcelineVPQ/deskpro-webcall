@@ -39,8 +39,7 @@ Use headphones on the laptop. The two devices in one room will feed back otherwi
     messages for about 12 hours, but all it ever sees is unreadable ciphertext. The room ID is effectively a
     password, so make it hard to guess.
   - Messages are split into chunks of up to 3000 characters, because ntfy.sh turns message bodies over
-    4096 bytes into file attachments. They are not compressed, because `CompressionStream('deflate-raw')`
-    throws an error on Chromium older than 103, which the RoomOS WebEngine may be running.
+    4096 bytes into file attachments. They are not compressed.
   - **Fallback when the stream fails:** if the event stream never connects, the page checks `{relay}/v1/health`.
     - If it can't reach the relay at all, it says on screen that the relay is blocked on this network.
     - If the relay is reachable, it switches to polling `{relay}/{topic}/json?poll=1&since=<time>`: every 2.5 s
@@ -90,10 +89,15 @@ because the Desk Pro has no visible console.
 | Selected pair shows `relay` | Media is going through TURN (it works, but adds latency) |
 | Selected pair shows `.local` addresses | The browser hid its real IP behind an mDNS name. Firefox does this. Across subnets, the Desk Pro may not resolve it; STUN or TURN gives other candidates |
 
-## Relay on the work laptop (when ntfy.sh is blocked)
+## Relay on the work laptop (needed for the Desk Pro)
 
-If the Desk Pro's network blocks ntfy.sh (the page says **Signaling relay blocked**), run the bundled relay
-on a laptop the Desk Pro can reach. The relay is `server.js`: Node standard library only, so there's no
+The Desk Pro's WebEngine (RoomOS, QtWebEngine 6.10.3 / Chromium 134, measured with `check.html`) refuses every
+request from a page to another site. That includes fetch, no-CORS fetch, the event stream and WebSocket, even
+though it opens the same URLs as pages. So the GitHub Pages site can't reach ntfy.sh, or any other relay, from
+the Desk Pro. The page has to come from the relay itself.
+
+Run the bundled relay on a laptop the Desk Pro can reach, and open the page **from the relay**:
+`https://<laptop-ip>:8443/…`, not from GitHub Pages. The relay is `server.js`: Node standard library only, so there's no
 `npm install`. It speaks the same small subset of the ntfy protocol, and it also serves the page.
 
 **One-time setup (Windows):**
@@ -115,12 +119,12 @@ on a laptop the Desk Pro can reach. The relay is `server.js`: Node standard libr
 **Check before calling.** On the Desk Pro, open the `check:` URL the relay printed:
 
 ```
-xCommand UserInterface WebView Display Url: "https://<laptop-ip>:8443/v1/health"
+xCommand UserInterface WebView Display Url: "https://<laptop-ip>:8443/check.html?signal=https://<laptop-ip>:8443"
 ```
 
 | Desk Pro shows | Meaning |
 | --- | --- |
-| `{"healthy":true}` | Network and certificate are fine. Make the call |
+| The check page, with a green verdict | Network, certificate and relay are all fine. Make the call |
 | Certificate error | The WebEngine doesn't trust the uploaded CA. Check the upload in step 4 |
 | Timeout or can't connect | The network path is blocked: the laptop's firewall (step 2) or routing between the Desk Pro's VLAN and the laptop |
 

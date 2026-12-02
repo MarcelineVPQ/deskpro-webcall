@@ -11,8 +11,13 @@
  * with a key derived from the room ID, so the relay (which caches messages)
  * only ever sees ciphertext. Messages are split into <=3000-char chunks
  * because ntfy turns bodies over 4096 bytes into file attachments. No
- * compression: CompressionStream('deflate-raw') throws on Chromium < 103,
- * which may be what the RoomOS WebEngine runs.
+ * compression (keeps the wire format simple; a few chunks per call is fine).
+ *
+ * The Desk Pro WebEngine (RoomOS, QtWebEngine 6.10 / Chromium 134) refuses
+ * every request from a page to another site (fetch, no-cors fetch,
+ * EventSource, WebSocket), while it opens the same URLs as pages. So on the
+ * Desk Pro the relay must serve this page itself: open https://relay/ with
+ * ?signal= pointing at that same relay (server.js does this).
  *
  * Transport: EventSource on {signal}/{topic}/sse. If that keeps failing
  * before it ever connects, the page checks {signal}/v1/health: unreachable
@@ -34,7 +39,7 @@
  */
 'use strict';
 
-const APP_VERSION = '5';         // keep in step with ?v= in index.html (cache busting)
+const APP_VERSION = '6';         // keep in step with ?v= in index.html (cache busting)
 const WIRE = 'dpwc3';            // message prefix; bump when the wire format changes
 const CHUNK_CHARS = 3000;
 const GATHER_TIMEOUT_MS = 4000;
@@ -290,6 +295,7 @@ async function probeRelay() {
       reachable = true;
     } catch { /* genuinely unreachable */ }
     if (!joined) return;
+    const sameSite = new URL(SIGNAL).origin === location.origin;
     if (reachable) {
       showError(`The relay ${SIGNAL} is reachable, but this browser discards its responses (${e.name}: ${e.message} ` +
         'on a normal request, success without CORS). Either something on the network strips the CORS headers, or ' +
@@ -297,10 +303,12 @@ async function probeRelay() {
         'that serves this page itself (README: "Relay on the work laptop").');
       setStatus('Relay responses blocked (CORS)', 'error');
     } else {
-      showError(`This device cannot reach the signaling relay ${SIGNAL} (${e.name}: ${e.message}, also without CORS). ` +
-        'A firewall or web filter is probably blocking it. Open check.html on this device for details, or use ' +
-        'a relay this network can reach with ?signal=.');
-      setStatus('Signaling relay blocked', 'error');
+      showError(sameSite
+        ? `This device cannot reach the signaling relay ${SIGNAL} (${e.name}: ${e.message}). Is the relay still running?`
+        : `This browser refuses requests from this page to ${SIGNAL} (${e.name}: ${e.message}, also without CORS). ` +
+          'The Cisco Desk Pro does this for every other site, even when the URL opens fine as a page. ' +
+          'Open the page from a relay that serves it itself (README: "Relay on the work laptop").');
+      setStatus(sameSite ? 'Signaling relay unreachable' : 'Requests to other sites blocked', 'error');
     }
     return;
   }

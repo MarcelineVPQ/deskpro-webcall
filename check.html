@@ -1,98 +1,307 @@
 <!DOCTYPE html>
 <!--
-  Camera/mic check for the Cisco Desk Pro RoomOS WebEngine (GitHub Pages root).
-  Requests getUserMedia({video:true,audio:true}) on load, shows the local
-  preview, and prints every error on screen. Deliberately simple: one file,
-  no external scripts or styles, plain promises.
+  Device check for the Cisco Desk Pro RoomOS WebEngine.
+  1. Camera/mic: getUserMedia({video:true,audio:true}) with a live preview.
+  2. Signaling relay: which kinds of requests to the relay this browser can
+     actually use (normal fetch, no-CORS fetch, event stream, WebSocket,
+     polling, end-to-end delivery), plus the browser version.
+  Everything is reported on screen (the Desk Pro has no visible console).
+  One file, no external scripts or styles. ?signal=URL tests another relay.
 -->
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Camera check</title>
+  <title>Device check</title>
   <style>
     :root {
       --bg: #0f1115;
+      --surface: #1a1d24;
       --text: #e8eaed;
       --muted: #9aa0a6;
+      --border: #2c313a;
       --ok: #66bb6a;
+      --warn: #ffb74d;
       --error: #ef5350;
       --button: #2e7d32;
       --gap: 16px;
       --font: system-ui, sans-serif;
+      --mono: ui-monospace, Menlo, Consolas, monospace;
     }
-    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 20px/1.4 var(--font); }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 18px/1.4 var(--font); }
     body { display: flex; flex-direction: column; gap: var(--gap); padding: var(--gap); box-sizing: border-box; }
     h1 { margin: 0; font-size: 26px; }
-    #status { margin: 0; color: var(--muted); }
-    #status.ok { color: var(--ok); }
-    #video { flex: 1; min-height: 0; width: 100%; background: #000; object-fit: contain; }
-    #errors { color: var(--error); white-space: pre-wrap; margin: 0; }
-    button { min-height: 64px; padding: 0 32px; font: inherit; color: var(--text); background: var(--button); border: 0; border-radius: 10px; align-self: flex-start; }
+    h2 { margin: 0 0 8px; font-size: 20px; }
+    main { flex: 1; min-height: 0; display: flex; gap: var(--gap); }
+    section { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: var(--gap); overflow: auto; }
+    #camera { flex: 2; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+    #relay { flex: 3; min-width: 0; }
+    #video { flex: 1; min-height: 0; width: 100%; background: #000; object-fit: contain; border-radius: 8px; }
+    .ok { color: var(--ok); }
+    .warn { color: var(--warn); }
+    .error { color: var(--error); }
+    .muted { color: var(--muted); }
+    #status, #verdict { margin: 0; }
+    #verdict { font-weight: 600; margin: 8px 0; }
+    #errors { margin: 0; color: var(--error); white-space: pre-wrap; font: inherit; }
+    #errors:empty { display: none; }
+    table { width: 100%; border-collapse: collapse; font-size: 16px; }
+    th, td { text-align: left; vertical-align: top; padding: 4px 8px 4px 0; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    td.detail { font-family: var(--mono); font-size: 14px; word-break: break-all; }
+    #browser { font-family: var(--mono); font-size: 14px; color: var(--muted); word-break: break-all; margin: 0 0 8px; }
+    button { min-height: 64px; padding: 0 32px; font: inherit; color: var(--text); background: var(--button); border: 0; border-radius: 10px; }
+    .buttons { display: flex; gap: var(--gap); }
   </style>
 </head>
 <body>
-  <h1>Camera check</h1>
-  <p id="status">Requesting camera and microphone...</p>
-  <video id="video" autoplay playsinline muted></video>
+  <h1>Device check</h1>
+  <main>
+    <section id="camera">
+      <h2>Camera and microphone</h2>
+      <p id="status">Requesting camera and microphone...</p>
+      <video id="video" autoplay playsinline muted></video>
+    </section>
+    <section id="relay">
+      <h2>Signaling relay: <span id="relayUrl"></span></h2>
+      <p id="browser"></p>
+      <p id="verdict" class="muted">Running tests...</p>
+      <table>
+        <thead><tr><th>Test</th><th>Result</th><th>Detail</th><th>Time</th></tr></thead>
+        <tbody id="results"></tbody>
+      </table>
+    </section>
+  </main>
   <pre id="errors"></pre>
-  <button id="retry">Try again</button>
+  <div class="buttons">
+    <button id="retryCamera">Retry camera</button>
+    <button id="retryRelay">Rerun relay tests</button>
+  </div>
 
   <script>
-    var statusEl = document.getElementById('status');
+    'use strict';
     var errorsEl = document.getElementById('errors');
+    function showError(text) { errorsEl.textContent += text + '\n'; }
+    window.onerror = function (msg, src, line) { showError('Script error: ' + msg + ' (line ' + line + ')'); };
+
+    // ---------- camera ----------
+
+    var statusEl = document.getElementById('status');
     var video = document.getElementById('video');
 
-    function showError(text) {
-      errorsEl.textContent += text + '\n';
-    }
-
-    // Surface anything unexpected too, since the WebEngine has no visible console.
-    window.onerror = function (msg, src, line) {
-      showError('Script error: ' + msg + ' (line ' + line + ')');
-    };
-
-    function start() {
-      errorsEl.textContent = '';
+    function startCamera() {
       statusEl.className = '';
       statusEl.textContent = 'Requesting camera and microphone...';
-
       if (!window.isSecureContext) {
-        statusEl.textContent = 'Blocked';
-        showError('Page is not a secure context (needs HTTPS), so getUserMedia is unavailable.');
+        statusEl.className = 'error';
+        statusEl.textContent = 'Blocked: page is not HTTPS, so getUserMedia is unavailable.';
         return;
       }
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        statusEl.textContent = 'Not supported';
-        showError('navigator.mediaDevices.getUserMedia is not available in this browser.');
+        statusEl.className = 'error';
+        statusEl.textContent = 'navigator.mediaDevices.getUserMedia is not available in this browser.';
         return;
       }
-
       navigator.mediaDevices.getUserMedia({video: true, audio: true}).then(function (stream) {
-        if (video.srcObject) {
-          video.srcObject.getTracks().forEach(function (t) { t.stop(); });
-        }
+        if (video.srcObject) video.srcObject.getTracks().forEach(function (t) { t.stop(); });
         video.srcObject = stream;
         var v = stream.getVideoTracks()[0];
         var a = stream.getAudioTracks()[0];
         statusEl.className = 'ok';
-        statusEl.textContent = 'Camera: ' + (v ? v.label || 'on' : 'none') +
-          ' | Microphone: ' + (a ? a.label || 'on' : 'none');
+        statusEl.textContent = 'Camera: ' + (v ? v.label || 'on' : 'none') + ' | Microphone: ' + (a ? a.label || 'on' : 'none');
       }).catch(function (err) {
-        statusEl.textContent = 'Failed';
-        showError((err && err.name ? err.name : 'Error') + ': ' + (err && err.message ? err.message : String(err)));
-        if (err && err.name === 'NotAllowedError') {
-          showError('Permission was denied. On the Desk Pro, check the WebEngine camera/microphone settings.');
-        } else if (err && err.name === 'NotFoundError') {
-          showError('No camera or microphone was exposed to the web engine.');
-        } else if (err && err.name === 'NotReadableError') {
-          showError('The device is in use by something else (for example RoomOS itself).');
+        statusEl.className = 'error';
+        var hint = {
+          NotAllowedError: ' Permission denied: check the WebEngine camera/microphone settings.',
+          NotFoundError: ' No camera or microphone was exposed to the web engine.',
+          NotReadableError: ' The device is in use by something else (for example RoomOS itself).'
+        }[err && err.name] || '';
+        statusEl.textContent = (err && err.name ? err.name : 'Error') + ': ' + (err && err.message ? err.message : String(err)) + hint;
+      });
+    }
+
+    // ---------- relay tests ----------
+
+    var params = new URLSearchParams(location.search);
+    var SIGNAL = (params.get('signal') || 'https://ntfy.sh').replace(/\/+$/, '');
+    var TIMEOUT_MS = 8000;
+    var resultsEl = document.getElementById('results');
+    var verdictEl = document.getElementById('verdict');
+    var running = false;
+    document.getElementById('relayUrl').textContent = SIGNAL;
+
+    function browserInfo() {
+      var ua = navigator.userAgent;
+      var m = /Chrome\/(\d+)/.exec(ua);
+      var deflateRaw = false;
+      try { new CompressionStream('deflate-raw'); deflateRaw = true; } catch (e) { /* unsupported */ }
+      document.getElementById('browser').textContent = 'Browser: ' + (m ? 'Chromium ' + m[1] : 'not Chromium') +
+        ' | CompressionStream deflate-raw: ' + (deflateRaw ? 'yes' : 'no') + ' | ' + ua;
+    }
+
+    function row(name) {
+      var tr = document.createElement('tr');
+      tr.innerHTML = '<td></td><td class="muted">running...</td><td class="detail"></td><td></td>';
+      tr.children[0].textContent = name;
+      resultsEl.appendChild(tr);
+      var t0 = performance.now();
+      return function (kind, result, detail) {
+        tr.children[1].className = kind;
+        tr.children[1].textContent = result;
+        tr.children[2].textContent = detail || '';
+        tr.children[3].textContent = Math.round(performance.now() - t0) + ' ms';
+      };
+    }
+
+    function errText(e) {
+      return (e && e.name ? e.name + ': ' : '') + (e && e.message ? e.message : String(e));
+    }
+
+    function withTimeout(promise, ms, what) {
+      return new Promise(function (resolve, reject) {
+        var t = setTimeout(function () { reject(new Error('no answer within ' + ms / 1000 + ' s (' + what + ')')); }, ms);
+        promise.then(function (v) { clearTimeout(t); resolve(v); }, function (e) { clearTimeout(t); reject(e); });
+      });
+    }
+
+    function timedFetch(url, opts) {
+      var ctrl = new AbortController();
+      var t = setTimeout(function () { ctrl.abort(); }, TIMEOUT_MS);
+      opts = Object.assign({cache: 'no-store', signal: ctrl.signal}, opts || {});
+      return fetch(url, opts).finally(function () { clearTimeout(t); });
+    }
+
+    function publishNoCors(topic, text) {
+      return timedFetch(SIGNAL + '/' + topic, {method: 'POST', mode: 'no-cors', body: text});
+    }
+
+    // Opens a receiver, publishes a marker once it is open, and waits for the marker to come back.
+    function receiveTest(name, topic, open) {
+      var done = row(name);
+      var marker = 'probe-' + Math.random().toString(36).slice(2, 10);
+      var conn;
+      return new Promise(function (resolve) {
+        var finished = false;
+        var finish = function (kind, result, detail) {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          try { conn && conn.close(); } catch (e) { /* ignore */ }
+          done(kind, result, detail);
+          resolve(kind === 'ok');
+        };
+        var timer = setTimeout(function () {
+          finish('error', 'FAIL', opened ? 'opened, but our test message never arrived' : 'did not open within ' + TIMEOUT_MS / 1000 + ' s');
+        }, TIMEOUT_MS * 2);
+        var opened = false;
+        try {
+          conn = open(function onOpen() {
+            if (opened) return;
+            opened = true;
+            publishNoCors(topic, marker).catch(function (e) { finish('error', 'FAIL', 'opened, but publishing failed: ' + errText(e)); });
+          }, function onData(text) {
+            if (text.indexOf(marker) !== -1) finish('ok', 'OK', 'opened and received our test message');
+          }, function onError(detail) {
+            if (!opened) finish('error', 'FAIL', detail);
+          });
+        } catch (e) {
+          finish('error', 'FAIL', errText(e));
         }
       });
     }
 
-    document.getElementById('retry').onclick = start;
-    start();
+    async function runRelayTests() {
+      if (running) return;
+      running = true;
+      resultsEl.textContent = '';
+      verdictEl.className = 'muted';
+      verdictEl.textContent = 'Running tests...';
+      var topic = 'dpwc-probe-' + Math.random().toString(36).slice(2, 12);
+      var r = {};
+
+      var d = row('This site (same origin)');
+      try {
+        var res0 = await timedFetch('check.html');
+        d(res0.ok ? 'ok' : 'error', res0.ok ? 'OK' : 'FAIL', 'HTTP ' + res0.status);
+      } catch (e) { d('error', 'FAIL', errText(e)); }
+
+      d = row('Relay health, normal request (needs CORS)');
+      try {
+        var res1 = await timedFetch(SIGNAL + '/v1/health');
+        var body = await res1.text();
+        r.cors = res1.ok;
+        d(res1.ok ? 'ok' : 'error', res1.ok ? 'OK' : 'FAIL', 'HTTP ' + res1.status + ' ' + body.slice(0, 80));
+      } catch (e) { r.cors = false; d('error', 'FAIL', errText(e)); }
+
+      d = row('Relay health, no-CORS request (reachability only)');
+      try {
+        var res2 = await timedFetch(SIGNAL + '/v1/health', {mode: 'no-cors'});
+        r.reach = true;
+        d('ok', 'OK', 'reachable (response type: ' + res2.type + ')');
+      } catch (e) { r.reach = false; d('error', 'FAIL', errText(e)); }
+
+      d = row('Publish, normal request (needs CORS)');
+      try {
+        var res3 = await timedFetch(SIGNAL + '/' + topic, {method: 'POST', body: 'probe-cors'});
+        r.pubCors = res3.ok;
+        d(res3.ok ? 'ok' : 'error', res3.ok ? 'OK' : 'FAIL', 'HTTP ' + res3.status);
+      } catch (e) { r.pubCors = false; d('error', 'FAIL', errText(e)); }
+
+      d = row('Publish, no-CORS request');
+      try {
+        await publishNoCors(topic, 'probe-nocors');
+        r.pubNoCors = true;
+        d('ok', 'OK', 'sent (the browser cannot see the answer)');
+      } catch (e) { r.pubNoCors = false; d('error', 'FAIL', errText(e)); }
+
+      d = row('Polling read (needs CORS)');
+      try {
+        var res4 = await timedFetch(SIGNAL + '/' + topic + '/json?poll=1&since=5m');
+        var text = await res4.text();
+        var n = text.split('\n').filter(function (l) { return l.indexOf('"event":"message"') !== -1; }).length;
+        r.poll = res4.ok;
+        d(res4.ok ? 'ok' : 'error', res4.ok ? 'OK' : 'FAIL', 'HTTP ' + res4.status + ', ' + n + ' test message(s) read back');
+      } catch (e) { r.poll = false; d('error', 'FAIL', errText(e)); }
+
+      r.sse = await receiveTest('Event stream (EventSource, needs CORS)', topic, function (onOpen, onData, onError) {
+        var es = new EventSource(SIGNAL + '/' + topic + '/sse');
+        es.onopen = function (e) { if (e.data === undefined) onOpen(); };
+        es.onmessage = function (e) { onData(e.data); };
+        es.onerror = function () { onError('error event, readyState ' + es.readyState + (es.readyState === 2 ? ' (closed)' : ' (retrying)')); };
+        return es;
+      });
+
+      r.ws = await receiveTest('WebSocket (not subject to CORS)', topic, function (onOpen, onData, onError) {
+        var ws = new WebSocket(SIGNAL.replace(/^http/, 'ws') + '/' + topic + '/ws');
+        ws.onopen = onOpen;
+        ws.onmessage = function (e) { onData(String(e.data)); };
+        ws.onerror = function () { onError('error event (connection refused, blocked, or not supported by this relay)'); };
+        ws.onclose = function (e) { onError('closed, code ' + e.code); };
+        return ws;
+      });
+
+      var v;
+      if (r.cors && r.sse) {
+        v = ['ok', 'The relay works fully from this browser. If calls still fail, compare the room code on both screens.'];
+      } else if (r.cors && r.poll) {
+        v = ['warn', 'The relay works with polling (the event stream does not). The call page switches to polling by itself.'];
+      } else if (r.reach && r.ws && r.pubNoCors) {
+        v = ['warn', 'The relay is reachable, but this browser discards its normal responses (CORS). WebSocket plus no-CORS publishing works, so a WebSocket transport would get around it.'];
+      } else if (r.reach) {
+        v = ['error', 'The relay is reachable, but this browser discards its responses (CORS) and WebSocket does not work either. Use a relay that serves the page itself (README: "Relay on the work laptop").'];
+      } else {
+        v = ['error', 'The relay is not reachable from this device: blocked network, filter, or certificate problem.'];
+      }
+      verdictEl.className = v[0];
+      verdictEl.textContent = v[1];
+      running = false;
+    }
+
+    document.getElementById('retryCamera').onclick = startCamera;
+    document.getElementById('retryRelay').onclick = runRelayTests;
+    browserInfo();
+    startCamera();
+    runRelayTests();
   </script>
 </body>
 </html>

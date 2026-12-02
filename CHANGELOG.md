@@ -3,12 +3,16 @@
 ## [Unreleased]
 
 ### Fixed
+- "Failed to fetch" from the relay health check is no longer always reported as a blocked network: a no-CORS
+  request now tells a blocked network apart from responses the browser discards (CORS).
 - Desk Pro stuck on "signaling reconnecting": when the event stream never connects, the page checks the
   relay's health and falls back to HTTP polling (or reports the relay as blocked on screen).
 - Calls stuck on "Waiting for the other side" when one browser lacks `CompressionStream('deflate-raw')`
   (Chromium < 103, possibly the RoomOS WebEngine): signaling is no longer compressed.
 
 ### Added
+- `check.html` is now a full device check: camera/mic plus relay tests (normal vs no-CORS requests, publish,
+  polling, event stream, WebSocket, end-to-end delivery), browser version and a plain-language verdict.
 - Relay on the work laptop: `start-relay.cmd` (Windows double-click) and automatic certificates.
   `server.js` creates a local CA once and re-issues the server certificate whenever the machine's IPs change,
   so the CA is uploaded to the Desk Pro only once. It prints the check/call URLs on start.

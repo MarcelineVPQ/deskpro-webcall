@@ -34,7 +34,7 @@
  */
 'use strict';
 
-const APP_VERSION = '4';         // keep in step with ?v= in index.html (cache busting)
+const APP_VERSION = '5';         // keep in step with ?v= in index.html (cache busting)
 const WIRE = 'dpwc3';            // message prefix; bump when the wire format changes
 const CHUNK_CHARS = 3000;
 const GATHER_TIMEOUT_MS = 4000;
@@ -282,10 +282,26 @@ async function probeRelay() {
     body = await res.text();
   } catch (e) {
     if (!joined) return;
-    showError(`This device cannot reach the signaling relay ${SIGNAL} at all (${e.name}: ${e.message}). ` +
-      'It is most likely blocked by a firewall or web filter on this network. Ask for it to be allowed, ' +
-      'or use a relay this network can reach with ?signal=.');
-    setStatus('Signaling relay blocked', 'error');
+    // "Failed to fetch" covers both a blocked network and a response the browser discarded for
+    // lacking CORS headers. A no-cors request succeeds in the second case, so it tells them apart.
+    let reachable = false;
+    try {
+      await fetch(url, {mode: 'no-cors', cache: 'no-store'});
+      reachable = true;
+    } catch { /* genuinely unreachable */ }
+    if (!joined) return;
+    if (reachable) {
+      showError(`The relay ${SIGNAL} is reachable, but this browser discards its responses (${e.name}: ${e.message} ` +
+        'on a normal request, success without CORS). Either something on the network strips the CORS headers, or ' +
+        'this browser restricts requests to other sites. Open check.html on this device for details, or use a relay ' +
+        'that serves this page itself (README: "Relay on the work laptop").');
+      setStatus('Relay responses blocked (CORS)', 'error');
+    } else {
+      showError(`This device cannot reach the signaling relay ${SIGNAL} (${e.name}: ${e.message}, also without CORS). ` +
+        'A firewall or web filter is probably blocking it. Open check.html on this device for details, or use ' +
+        'a relay this network can reach with ?signal=.');
+      setStatus('Signaling relay blocked', 'error');
+    }
     return;
   }
   if (!joined) return;

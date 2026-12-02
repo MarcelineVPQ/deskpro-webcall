@@ -5,8 +5,9 @@ browser. Both sides open the same GitHub Pages site, enter the same room ID, and
 peer-to-peer. It uses no frameworks, and you don't need to run a server.
 
 **Site:** https://marcelinevpq.github.io/deskpro-webcall/
-**Camera check:** https://marcelinevpq.github.io/deskpro-webcall/check.html (Phase 1: confirmed
-on a Desk Pro that the WebEngine gives web pages the camera and microphone through `getUserMedia`)
+**Device check:** https://marcelinevpq.github.io/deskpro-webcall/check.html: a camera and microphone preview
+(confirmed working on a Desk Pro), plus tests of which kinds of requests to the signaling relay this browser
+can use, and a verdict. `?signal=<url>` tests another relay.
 
 Derived from the WebRTC samples
 [getUserMedia demo](https://github.com/webrtc/samples/tree/gh-pages/src/content/getusermedia/gum)

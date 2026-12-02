@@ -60,7 +60,7 @@ Use headphones on the laptop. The two devices in one room will feed back otherwi
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `room=<id>` | (empty) | Fill in the room ID |
-| `signal=<url>` | `https://ntfy.sh` | Signaling relay, e.g. your own `server.js` (see below) |
+| `signal=<url>` | `https://ntfy.sh` | Signaling relay, e.g. the work-laptop relay (see below) |
 | `stun=<url,url>` or `stun=none` | `stun:stun.l.google.com:19302` | STUN servers |
 | `turn=<url>&user=<u>&pass=<p>` | none | TURN relay, for networks where direct media can't get through |
 | `transport=poll` | (stream, falls back on its own) | Force polling instead of the event stream |
@@ -89,19 +89,49 @@ because the Desk Pro has no visible console.
 | Selected pair shows `relay` | Media is going through TURN (it works, but adds latency) |
 | Selected pair shows `.local` addresses | The browser hid its real IP behind an mDNS name. Firefox does this. Across subnets, the Desk Pro may not resolve it; STUN or TURN gives other candidates |
 
-## Self-hosted relay (optional)
+## Relay on the work laptop (when ntfy.sh is blocked)
 
-If ntfy.sh is blocked by a firewall, or you'd rather keep signaling on your own network, run the bundled
-relay. It's Node standard library only, with no `npm install`. It speaks the same small subset of the ntfy
-protocol and also serves the page.
+If the Desk Pro's network blocks ntfy.sh (the page says **Signaling relay blocked**), run the bundled relay
+on a laptop the Desk Pro can reach. The relay is `server.js`: Node standard library only, so there's no
+`npm install`. It speaks the same small subset of the ntfy protocol, and it also serves the page.
 
-```bash
-scripts/make-cert.sh <server-lan-ip>     # once; then upload certs/ca.pem to the Desk Pro as a trusted CA
-node server.js                            # https://<server-lan-ip>:8443
+**One-time setup (Windows):**
+
+1. **Get the code.** Download
+   https://github.com/MarcelineVPQ/deskpro-webcall/archive/refs/heads/main.zip and extract it, or `git clone` the repo.
+   You need Node.js from https://nodejs.org.
+2. **Start the relay.** Double-click `start-relay.cmd`.
+   - The first start creates `certs\ca.pem` (a local certificate authority) and a server certificate for the
+     laptop's current IP addresses. It then prints the exact URLs to use.
+   - If Windows Firewall asks, allow Node.js on **Domain** and **Private** networks. If it never asks
+     and the Desk Pro can't connect, an admin can open the port with
+     `netsh advfirewall firewall add rule name="deskpro-webcall relay" dir=in action=allow protocol=TCP localport=8443`.
+3. **Trust the CA on the laptop.** Run this in the extracted folder (no admin needed; confirm the dialog), then restart the browser:
+   `certutil -user -addstore Root certs\ca.pem`
+4. **Trust the CA on the Desk Pro.** In the Desk Pro's web interface, upload `certs\ca.pem` as a custom
+   certificate authority (Security → Certificate Authorities).
+
+**Check before calling.** On the Desk Pro, open the `check:` URL the relay printed:
+
+```
+xCommand UserInterface WebView Display Url: "https://<laptop-ip>:8443/v1/health"
 ```
 
-Open `https://<server-lan-ip>:8443/?signal=https://<server-lan-ip>:8443` on both sides, or use the
-GitHub Pages URL with the same `?signal=` parameter. The laptop also has to trust `certs/ca.pem`.
+| Desk Pro shows | Meaning |
+| --- | --- |
+| `{"healthy":true}` | Network and certificate are fine. Make the call |
+| Certificate error | The WebEngine doesn't trust the uploaded CA. Check the upload in step 4 |
+| Timeout or can't connect | The network path is blocked: the laptop's firewall (step 2) or routing between the Desk Pro's VLAN and the laptop |
+
+**Every call.** Start the relay, open the `Desk Pro:` command it printed on the Desk Pro, and open the `call:` URL on
+the laptop. Then join the same room on both. The two sides must use the same relay.
+
+**IP changes:** if the laptop gets a new IP address, restart the relay. It issues a new server certificate
+from the same CA, so you don't upload anything again. `certs\ca-key.pem` can issue certificates the Desk Pro
+trusts, so keep it on that laptop; `certs/` is in `.gitignore`.
+
+Options: `--port <n>`, `--name <extra-hostname-or-ip>` (adds a name to the certificate), or
+`--cert`/`--key` to use your own certificate instead.
 
 ## Tests
 

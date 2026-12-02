@@ -10,18 +10,21 @@
 //   GET  /v1/health                   {"healthy":true}
 // and also serves the page itself (index.html, check.html, assets/).
 //
-// Usage:
-//   scripts/make-cert.sh <server-ip>       # once; trust certs/ca.pem on the Desk Pro
-//   node server.js [--port 8443] [--cert certs/cert.pem] [--key certs/key.pem]
+// Usage (Windows: double-click start-relay.cmd):
+//   node server.js [--port 8443] [--name extra-host-or-ip ...]
+//   node server.js --cert my.pem --key my-key.pem   (use your own certificate instead)
 //   (--break-sse makes /sse fail, for testing the page's polling fallback)
-// Then open https://<server-ip>:8443/?signal=https://<server-ip>:8443 on both clients
-// (or the GitHub Pages URL with the same ?signal= parameter).
+// Without --cert/--key it manages certs/ itself (scripts/make-cert.js): a local CA
+// created once (upload certs/ca.pem to the Desk Pro one time), and a server
+// certificate re-issued on start whenever this machine's IP addresses change.
+// On start it prints the URLs to open on the Desk Pro and the laptop.
 'use strict';
 
 const https = require('node:https');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const {ensureCerts} = require('./scripts/make-cert.js');
 
 function arg(name, fallback) {
   const i = process.argv.indexOf(`--${name}`);
@@ -29,8 +32,9 @@ function arg(name, fallback) {
 }
 
 const PORT = Number(arg('port', process.env.PORT || 8443));
-const CERT = arg('cert', path.join(__dirname, 'certs', 'cert.pem'));
-const KEY = arg('key', path.join(__dirname, 'certs', 'key.pem'));
+const OWN_CERT = arg('cert', null);
+const OWN_KEY = arg('key', null);
+const CERT_DIR = path.join(__dirname, 'certs');
 const MAX_MESSAGE = 4096;       // same limit as ntfy.sh
 const KEEPALIVE_MS = 25000;     // SSE comment so proxies keep the stream open
 const KEEP_MESSAGES = 200;      // per topic, for polling clients
@@ -50,11 +54,20 @@ const CORS = {
   'Access-Control-Allow-Headers': '*',
 };
 
-if (!fs.existsSync(CERT) || !fs.existsSync(KEY)) {
-  console.error(`Missing TLS cert/key (${CERT}, ${KEY}).\n` +
-    'Browsers only allow camera access and mixed requests from HTTPS. Run scripts/make-cert.sh <server-ip> first,\n' +
-    'or pass --cert/--key for a certificate the Desk Pro trusts.');
-  process.exit(1);
+let CERT, KEY, certInfo = null;
+if (OWN_CERT || OWN_KEY) {
+  if (!OWN_CERT || !OWN_KEY || !fs.existsSync(OWN_CERT) || !fs.existsSync(OWN_KEY)) {
+    console.error('--cert and --key must both name existing PEM files.');
+    process.exit(1);
+  }
+  CERT = OWN_CERT;
+  KEY = OWN_KEY;
+} else {
+  const extra = [];
+  process.argv.forEach((a, i) => { if (a === '--name' && process.argv[i + 1]) extra.push(process.argv[i + 1]); });
+  certInfo = ensureCerts(CERT_DIR, extra);
+  CERT = path.join(CERT_DIR, 'cert.pem');
+  KEY = path.join(CERT_DIR, 'key.pem');
 }
 
 const topics = new Map(); // topic -> Set(res)
@@ -148,7 +161,31 @@ const server = https.createServer({cert: fs.readFileSync(CERT), key: fs.readFile
   res.writeHead(404, CORS).end('not found');
 });
 
+server.on('error', e => {
+  console.error(e.code === 'EADDRINUSE' ? `Port ${PORT} is already in use (is the relay already running?). Use --port.` : e.message);
+  process.exit(1);
+});
+
 server.listen(PORT, () => {
   if (BREAK_SSE) console.log('--break-sse: /sse returns 503 (testing the polling fallback)');
-  console.log(`deskpro-webcall relay on https://0.0.0.0:${PORT}  (open https://<this-ip>:${PORT}/?signal=https://<this-ip>:${PORT})`);
+  console.log(`deskpro-webcall relay listening on port ${PORT}\n`);
+  if (certInfo) {
+    if (certInfo.caCreated) {
+      console.log('NEW local CA created. One time only: upload this file to the Desk Pro as a trusted CA,');
+      console.log('and trust it on this laptop (see README, "Relay on the work laptop"):');
+    } else {
+      console.log('Local CA (already set up; upload it again only if the Desk Pro lost it):');
+    }
+    console.log(`  ${path.join(CERT_DIR, 'ca.pem')}`);
+    console.log(`Server certificate ${certInfo.serverIssued ? 'issued' : 'kept'} for: ${certInfo.names.join(', ')}\n`);
+    const ips = certInfo.names.filter(n => /^\d+\.\d+\.\d+\.\d+$/.test(n) && n !== '127.0.0.1');
+    for (const ip of ips) {
+      const base = `https://${ip}:${PORT}`;
+      console.log(`If the Desk Pro reaches this laptop as ${ip}:`);
+      console.log(`  check:    ${base}/v1/health   (should show {"healthy":true})`);
+      console.log(`  call:     ${base}/?signal=${base}`);
+      console.log(`  Desk Pro: xCommand UserInterface WebView Display Url: "${base}/?signal=${base}"\n`);
+    }
+  }
+  console.log('Leave this window open during the call. Ctrl+C stops the relay.');
 });

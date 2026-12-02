@@ -9,6 +9,10 @@
   (Chromium < 103, possibly the RoomOS WebEngine): signaling is no longer compressed.
 
 ### Added
+- Relay on the work laptop: `start-relay.cmd` (Windows double-click) and automatic certificates.
+  `server.js` creates a local CA once and re-issues the server certificate whenever the machine's IPs change,
+  so the CA is uploaded to the Desk Pro only once. It prints the check/call URLs on start.
+- `scripts/make-cert.js`: pure-Node CA and server certificate generator (no openssl needed).
 - `?transport=poll`; `server.js` gains `/v1/health` and `/<topic>/json?poll=1&since=` plus `--break-sse` for tests.
 - `tests/run-e2e.sh poll|fallback` modes.
 - Relay delivery check (own message echoed back), with an on-screen error when signaling is not delivering.
@@ -26,6 +30,7 @@
 - `scripts/make-cert.sh` for a local CA and server certificate.
 
 ### Changed
+- `scripts/make-cert.sh` replaced by `scripts/make-cert.js`; the test runner uses it too.
 - `server.js` is now an optional self-hosted relay speaking the ntfy subset the page uses,
   and serves the page itself.
 

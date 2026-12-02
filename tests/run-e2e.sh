@@ -24,14 +24,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Throwaway cert for 127.0.0.1 (Firefox runs with acceptInsecureCerts).
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=127.0.0.1" \
-  -addext "subjectAltName=IP:127.0.0.1" -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
+# Throwaway CA + cert in the temp dir, from the same generator the relay uses.
+node scripts/make-cert.js --dir "$work/certs" > /dev/null
 
 port=18443
 extra=()
 [ "$mode" = fallback ] && extra=(--break-sse)
-node server.js --port "$port" "${extra[@]}" --cert "$work/cert.pem" --key "$work/key.pem" > "$work/server.log" 2>&1 & pids+=($!)
+node server.js --port "$port" "${extra[@]}" --cert "$work/certs/cert.pem" --key "$work/certs/key.pem" > "$work/server.log" 2>&1 & pids+=($!)
 "$gd" --port 4444 > "$work/gd1.log" 2>&1 & pids+=($!)
 "$gd" --port 4445 > "$work/gd2.log" 2>&1 & pids+=($!)
 for _ in $(seq 40); do
